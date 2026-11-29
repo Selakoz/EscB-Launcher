@@ -540,6 +540,22 @@ async function handleWebhook(request: Request, env: Env): Promise<Response> {
   const inDiscussion =
     explicitDiscussionId.length > 0 && chatId === explicitDiscussionId;
 
+  // Диагностика для Cloudflare -> Worker -> Logs (Real-time): каждый апдейт,
+  // его чат (строкой) и reply. Если здесь `chat` не совпадает с `discussion`,
+  // значит либо не та группа, либо TG_NEWS_DISCUSSION_ID не задан.
+  console.log(
+    "[TG Webhook]",
+    JSON.stringify({
+      chat: chatId,
+      discussion: explicitDiscussionId || "(unset)",
+      in_discussion: inDiscussion,
+      reply_to: message.reply_to_message?.message_id ?? null,
+      auto_forward: message.is_automatic_forward === true,
+      has_text: typeof message.text === "string",
+      has_caption: typeof message.caption === "string",
+    })
+  );
+
   // Автопересылка поста канала в привязанную группу обсуждения.
   // В группе у копии может быть свой message_id, отличный от id поста в
   // канале, поэтому запоминаем соответствие: ответ на копию должен попадать
@@ -629,6 +645,14 @@ async function handleWebhook(request: Request, env: Env): Promise<Response> {
     // Ответ в новостном чате/обсуждении на неизвестное сообщение: в основной
     // чат его отправлять нельзя, иначе обсуждение утечёт в игровой чат.
     if (inDiscussion || inNewsChat) {
+      console.log(
+        "[TG->DS]",
+        JSON.stringify({
+          chat: chatId,
+          reply_to: newsReplyToId,
+          reason: "unmatched_news_reply",
+        })
+      );
       return json({ ok: true, ignored: "unmatched_news_reply" });
     }
   }
@@ -1551,6 +1575,15 @@ async function routeNewsReply(
     // В треде все сообщения уже «под» постом новости: ссылка на сообщение
     // из родительского канала Discord не примет, поэтому шлём без неё.
     const sentId = await deliver(direct.discord_thread_id);
+    console.log(
+      "[TG->DS]",
+      JSON.stringify({
+        route: "news_thread_direct",
+        reply_to: replyToId,
+        thread: direct.discord_thread_id,
+        sent: sentId ?? false,
+      })
+    );
     if (sentId) {
       await remember(direct.discord_thread_id, sentId);
       return "news_thread_direct";
@@ -1581,6 +1614,15 @@ async function routeNewsReply(
     const sentId = await deliver(
       nested.discord_thread_id,
       isPost ? undefined : nested.discord_message_id
+    );
+    console.log(
+      "[TG->DS]",
+      JSON.stringify({
+        route: "news_thread_nested",
+        reply_to: replyToId,
+        thread: nested.discord_thread_id,
+        sent: sentId ?? false,
+      })
     );
     if (sentId) {
       await remember(nested.discord_thread_id, sentId);
@@ -1710,6 +1752,18 @@ async function sendNewsComment(
     if (!sent) {
       sent = await sendTelegramText(env, chatId, caption, replyId);
     }
+
+    // Видно в Cloudflare -> Worker -> Logs (Real-time): в какой чат ушло,
+    // на что отвечали и получилось ли. Причину отказа печатает
+    // sendTelegramText/sendTelegramMedia строкой выше.
+    console.log(
+      "[DS->TG Comment]",
+      JSON.stringify({
+        chat: chatId,
+        reply_to: replyId ?? "none",
+        sent: sent ?? false,
+      })
+    );
 
     if (sent) return sent;
   }
@@ -1854,13 +1908,32 @@ async function handleDiscordThreadComment(
   );
   if (!mapping) {
     // Не наш тред (обсуждение игры, тикеты и т.п.) — молча игнорируем.
-    return json({ ok: false, reason: "unknown_thread" }, 404);
+    console.log(
+      "[DS->TG Comment]",
+      JSON.stringify({ thread: threadId, reason: "unknown_thread" })
+    );
+    return json(
+      {
+        ok: false,
+        reason: "unknown_thread",
+        error: "Thread not found in news_threads",
+      },
+      404
+    );
   }
 
   // Комментарии идут в группу обсуждения, а не в канал публикации.
   const tgChatId = newsDiscussionChatId(env);
   if (tgChatId.length === 0) {
     return json({ ok: false, reason: "tg_discussion_not_configured" }, 500);
+  }
+  if ((env.TG_NEWS_DISCUSSION_ID ?? "").trim().length === 0) {
+    // Не ошибка: комментарий уйдёт в канал публикации. Но для привязанной
+    // группы это неверный чат, поэтому шумим в логах, а не молчим.
+    console.warn(
+      "[DS->TG Comment] TG_NEWS_DISCUSSION_ID is not set; falling back to",
+      tgChatId
+    );
   }
 
   const nick =
