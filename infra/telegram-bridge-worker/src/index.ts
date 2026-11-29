@@ -76,7 +76,11 @@ const THREAD_COMMENT_PATH = "/bridge/discord-thread-comment";
 
 // Русские строки интерфейса — менять только вместе с ТЗ.
 const NEWS_THREAD_PREFIX = "💬 Обсуждение: ";
-const NEWS_THREAD_BUTTON = "💬 Обсудить в Discord";
+// Приветствие в группе обсуждения. В самом посте канала НЕТ inline-кнопок:
+// любая своя клавиатура ломает нативную кнопку Telegram «Комментировать».
+const NEWS_WELCOME_TEXT =
+  "Комментарии под постом синхронизированы между Discord и Telegram.\n\n" +
+  "Будьте уважительными и не нарушайте правила общения.";
 const NEWS_THREAD_TITLE_MAX = 50;
 const NEWS_TITLE_MAX = 100;
 const NEWS_EXCERPT_MAX = 300;
@@ -1036,12 +1040,6 @@ function newsThreadName(title: string): string {
   return NEWS_THREAD_PREFIX + truncateChars(title.trim(), NEWS_THREAD_TITLE_MAX);
 }
 
-function discordThreadUrl(env: Env, threadId: string): string | null {
-  const guildId = (env.DS_GUILD_ID ?? "").trim();
-  if (guildId.length === 0) return null;
-  return `https://discord.com/channels/${guildId}/${threadId}`;
-}
-
 /**
  * Чат для комментариев новостей.
  *
@@ -1055,45 +1053,67 @@ function newsDiscussionChatId(env: Env): string {
   return (env.TG_NEWS_CHANNEL_ID ?? "").trim();
 }
 
-/** editMessageReplyMarkup не меняет текст поста, поэтому безопасен для чужих сообщений. */
-async function attachNewsButton(
+/**
+ * Приветствие в группе обсуждения.
+ *
+ * В канал кнопки не добавляются: пост должен остаться обычным сообщением
+ * канала, иначе Telegram не показывает нативную кнопку «Комментировать»
+ * (она появляется только у постов, привязанных к группе обсуждения).
+ *
+ * В привязанной группе у копии поста свой message_id, поэтому reply на id
+ * поста канала может быть отвергнут с "message to be replied not found".
+ * Тогда приветствие отправляется без reply — лучше без цитаты, чем никак.
+ */
+async function sendNewsWelcome(
   env: Env,
   chatId: string,
-  telegramMessageId: string,
-  url: string
-): Promise<void> {
+  telegramPostMessageId: string
+): Promise<string | null> {
   const token = env.TG_BOT_TOKEN;
-  if (typeof token !== "string" || token.length === 0) return;
+  if (typeof token !== "string" || token.length === 0) return null;
 
-  const messageId = Number(telegramMessageId);
-  if (!Number.isSafeInteger(messageId)) return;
+  const replyId = Number(telegramPostMessageId);
+  const attempts: Array<number | undefined> = Number.isSafeInteger(replyId)
+    ? [replyId, undefined]
+    : [undefined];
 
-  try {
-    const response = await fetch(
-      `${TG_API_BASE}/bot${token}/editMessageReplyMarkup`,
-      {
+  for (const replyTo of attempts) {
+    try {
+      const response = await fetch(`${TG_API_BASE}/bot${token}/sendMessage`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           chat_id: chatId,
-          message_id: messageId,
-          reply_markup: {
-            inline_keyboard: [[{ text: NEWS_THREAD_BUTTON, url }]],
-          },
+          text: NEWS_WELCOME_TEXT,
+          parse_mode: "Markdown",
+          ...(replyTo === undefined ? {} : { reply_to_message_id: replyTo }),
         }),
-      }
-    );
+      });
 
-    if (!response.ok) {
+      if (response.ok) {
+        const data = (await response.json()) as {
+          result?: { message_id?: number };
+        };
+        return data.result?.message_id ? String(data.result.message_id) : null;
+      }
+
+      const description = await readTelegramDescription(response);
       console.error(
-        "news: editMessageReplyMarkup failed:",
+        "news: welcome send failed:",
         response.status,
-        await readTelegramDescription(response)
+        description,
+        replyTo === undefined ? "(no reply)" : "(reply)"
       );
+
+      // Повторяем без reply только если причина — сама цитата.
+      if (!/repl/i.test(description)) return null;
+    } catch (err) {
+      console.error("news: welcome send error:", String(err));
+      return null;
     }
-  } catch (err) {
-    console.error("news: editMessageReplyMarkup error:", String(err));
   }
+
+  return null;
 }
 
 async function fetchMessageThread(
@@ -1248,12 +1268,9 @@ async function ensureNewsThread(
     news.id
   );
   if (existing) {
-    // Повторный ingest: кнопка могла не примениться (бот не был админом) —
-    // пробуем снова, это дешёвая идемпотентная операция.
-    const url = discordThreadUrl(env, existing.discord_thread_id);
-    if (url) {
-      await attachNewsButton(env, tgChannelId, existing.telegram_post_message_id, url);
-    }
+    // Повторный ingest: пост и тред уже созданы, повторно ничего не отправляем.
+    // Приветствие в группе — тоже одноразовое, иначе каждый ретрай добавлял бы
+    // ещё одно сообщение в обсуждение.
     return existing;
   }
 
@@ -1312,9 +1329,22 @@ async function ensureNewsThread(
   );
   if (!row) return null;
 
-  const url = discordThreadUrl(env, row.discord_thread_id);
-  if (url) {
-    await attachNewsButton(env, tgChannelId, row.telegram_post_message_id, url);
+  const welcomeChatId = (env.TG_NEWS_DISCUSSION_ID ?? "").trim();
+  if (welcomeChatId.length > 0) {
+    // Строго после того, как пост в канале уже существует: приветствие —
+    // reply на него. Если Telegram не примет цитату, sendNewsWelcome
+    // отправит сообщение без reply, но с тем же текстом.
+    const welcomeId = await sendNewsWelcome(
+      env,
+      welcomeChatId,
+      row.telegram_post_message_id
+    );
+    if (!welcomeId) {
+      console.error(
+        "news: welcome message was not delivered for post",
+        row.telegram_post_message_id
+      );
+    }
   }
 
   return row;
