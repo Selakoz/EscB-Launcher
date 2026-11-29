@@ -1,0 +1,27 @@
+name = "escapebook-news"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+compatibility_flags = ["nodejs_compat"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "escapebook-db"
+database_id = "add53d51-046d-41b2-95bb-272610cb2814"
+
+# Публичный бакет для картинок новостей. Ключи объектов — UUID.
+[[r2_buckets]]
+binding = "NEWS_MEDIA"
+bucket_name = "news-media"
+
+# R2_PUBLIC_URL намеренно НЕ объявлен в [vars]: значение задаётся в
+# Dashboard -> Workers -> escapebook-news -> Settings -> Variables and Secrets.
+# Рекомендуемый тип — Secret: wrangler deploy не затирает секреты. Если задать
+# его как Variable и не продублировать в [vars], деплой может удалить значение.
+#
+# Переменные/секреты:
+# - BRIDGE_SECRET  (Secret)  — общий секрет для x-bridge-secret.
+# - R2_PUBLIC_URL  (Secret)  — публичный URL бакета `news-media`
+#   (r2.dev или custom domain), без завершающего слеша.
+#
+# R2_ACCESS_KEY / R2_SECRET_KEY НЕ нужны: воркер использует нативный
+# binding NEWS_MEDIA. S3-ключи нужны только внешним клиентам R2.

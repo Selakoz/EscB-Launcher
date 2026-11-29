@@ -4,7 +4,7 @@ Cloudflare Worker that stores player Minecraft skins **directly in D1** as BLOBs
 No R2, no external object storage, no credit card.
 
 - Public: `GET /api/skins/:nickname.png`, `GET /api/skins/:nickname.json`,
-  `GET /api/skins/:nickname/info`
+  `GET /api/skins/:nickname/info`, `GET /api/skins/:nickname/face.png`
 - Authenticated: `POST /api/skins/upload`, `DELETE /api/skins`
 - CORS: `*` for public GETs; upload/delete restricted to `https://escapebook.site`
 - Limits: PNG only, max 1 MB, 64x64 or 64x32
@@ -72,7 +72,9 @@ missing`).
 | --- | --- | --- | --- |
 | `GET` | `/api/skins/:nickname.png` | no | Skin PNG, or the default Steve skin |
 | `GET` | `/api/skins/:nickname.json` | no | CustomSkinLoader profile (see below) |
+| `GET` | `/api/skins/textures/:file` | no | CSL texture alias: same PNG bytes as `:nickname.png` |
 | `GET` | `/api/skins/:nickname/info` | no | `{ nickname, exists, size_bytes, uploaded_at, updated_at }` |
+| `GET` | `/api/skins/:nickname/face.png` | no | 64x64 head preview (`image/png`), default Steve face when absent |
 | `POST` | `/api/skins/upload` | yes | `multipart/form-data`, field `file` |
 | `DELETE` | `/api/skins` | yes | Deletes the caller's skin (`?nickname=` fallback) |
 
@@ -88,6 +90,33 @@ Status codes: `400` invalid PNG/dimensions/nickname, `401` missing/invalid
 token, `413` file over 1 MB, `503` auth unavailable (missing config or the auth
 worker is down).
 
+## Face previews
+
+`GET /api/skins/<nickname>/face.png` returns a 64x64 PNG of just the head, for
+avatars in leaderboards, comments and profile cards. The browser does not need
+to download the full skin and crop it.
+
+- The face is the 8x8 patch at `(8, 8)` of the texture (the same coordinates in
+  both 64x64 and legacy 64x32 skins), enlarged 8x with **nearest-neighbour**
+  sampling. No interpolation, so it stays pixel-crisp.
+- Output is a 64x64 RGBA PNG, normally ~250-350 bytes.
+- Unknown nicknames, missing rows, D1 errors and PNG variants the built-in
+  decoder cannot read (16-bit, interlaced, ...) fall back to the default Steve
+  face cropped from the bundled default skin. The endpoint never fails an
+  `<img>` with a 5xx.
+- Supported stored skins: 8-bit PNG, colour types 0/2/3/4/6, filters 0-4,
+  non-interlaced. The upload endpoint already restricts skins to 64x64/64x32.
+- Headers: `Content-Type: image/png`, `Cache-Control: public, max-age=3600`,
+  `Access-Control-Allow-Origin: *`.
+- A nickname that is not nickname-shaped (letters, digits, underscore) or is
+  longer than 64 characters also gets the default face: avatars are cosmetic,
+  so a broken `<img>` is worse than a Steve head. No D1 lookup is performed in
+  that case.
+- Cache note: avatars are cached for an hour, so a freshly uploaded skin can
+  keep showing the old face until the cached copy expires.
+
+In the site, use `https://<worker-host>/api/skins/<nickname>/face.png` directly.
+
 ## Local development
 
 ```bash
@@ -99,26 +128,36 @@ npm run typecheck
 
 ## CustomSkinLoader
 
-CustomSkinLoader requests `<username>.json` from a skin source and expects a
-profile document. Point the mod's source at:
-
-```
-https://<worker-host>/api/skins
-```
-
-`GET /api/skins/Steve.json` returns `200 application/json`:
+CustomSkinLoader 15.1 uses the `CustomSkinAPI` loader. Point the mod's source
+at the worker, and keep the trailing slash on `root`:
 
 ```json
 {
-  "skin": {
-    "url": "https://escapebook-skins.fireman777sasha.workers.dev/api/skins/Steve.png",
-    "model": "default"
-  },
+  "name": "EscapeBook",
+  "type": "CustomSkinAPI",
+  "root": "https://<worker-host>/api/skins/",
+  "cacheExpire": 0,
+  "enableCaching": false
+}
+```
+
+For a player it requests `GET /api/skins/Steve.json` and expects a flat
+`CustomSkinAPI` profile whose `skin` field is a direct URL string:
+
+```json
+{
+  "skin": "https://<worker-host>/api/skins/Steve.png",
   "cape": null
 }
 ```
 
+The field must be a string, not an object: CustomSkinLoader parses it with
+Gson, and a nested `{ "url": ..., "model": ... }` fails with
+`JsonSyntaxException: Expected a string but was BEGIN_OBJECT at path $.skin`.
+
+The worker keeps the `/api/skins/textures/Steve.png` alias for compatibility
+with profile files that still point at `textures/`, and the direct
+`GET /api/skins/Steve.png` URL works for browsers and launchers.
+
 If the player has no stored skin the endpoint returns `{}` with `200`, which
-CSL treats as "no custom skin" and falls back to its default behaviour. The
-`.png` endpoint still serves the image directly (and the default Steve PNG when
-no skin is stored), so browser checks and direct image requests keep working.
+CSL treats as "no custom skin" and falls back to its default behaviour.

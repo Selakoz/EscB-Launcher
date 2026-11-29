@@ -145,7 +145,8 @@ internal sealed class LauncherService
 
         AppLog.Write(
             $"Minecraft started: nick={settings.Nickname}, build={build.Id}, " +
-            $"mc={build.McVersion}, ram={ramMb}MB, java={javaPath}, args={finalJvmArgs}");
+            $"mc={build.McVersion}, profile={ResolveVersionProfile(build)}, " +
+            $"ram={ramMb}MB, java={javaPath}, args={finalJvmArgs}");
 
         return new LaunchResult(process, javaPath, finalJvmArgs, LauncherPaths.GetGameLogFile(build.Id));
     }
@@ -192,14 +193,34 @@ internal sealed class LauncherService
                 $"Установка: {args.ProgressedTasks}/{args.TotalTasks} · {name}"));
         });
 
+        // CmlLib resolves the version by the folder name in versions/. For
+        // Forge/NeoForge that folder is not the vanilla mc_version (for example
+        // "neoforge-21.1.256"), so version_profile takes priority when present.
+        // This is the value handed to MLaunchOption indirectly: the version
+        // object below is what BuildProcess(version, launchOption) launches.
+        string versionProfile = ResolveVersionProfile(build);
+        AppLog.Write(
+            $"Resolving Minecraft profile: build={build.Id}, mc={build.McVersion}, " +
+            $"profile={versionProfile}");
+
         progress.Report(new LaunchProgress(50, $"Получение манифеста {build.McVersion}..."));
-        IVersion version = await launcher.GetVersionAsync(build.McVersion, cancellationToken);
+        IVersion version = await launcher.GetVersionAsync(versionProfile, cancellationToken);
 
         progress.Report(new LaunchProgress(50, $"Проверка файлов Minecraft {build.McVersion}..."));
         await launcher.InstallAsync(version, fileProgress, null, cancellationToken);
 
         return (launcher, version);
     }
+
+    /// <summary>
+    /// Folder name in <c>versions/</c> that CmlLib must load: the explicit
+    /// <c>version_profile</c> when set, otherwise <c>mc_version</c> for
+    /// backward compatibility with plain-vanilla builds.
+    /// </summary>
+    private static string ResolveVersionProfile(BuildInfo build) =>
+        string.IsNullOrWhiteSpace(build.VersionProfile)
+            ? build.McVersion
+            : build.VersionProfile;
 
     /// <summary>
     /// Shows an OK/Cancel prompt when the allocated heap exceeds the free physical RAM.

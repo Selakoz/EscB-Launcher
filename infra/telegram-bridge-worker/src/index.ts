@@ -16,6 +16,13 @@ interface Env {
   // Discord REST API (TG -> DS): bot token + target channel.
   DS_BOT_TOKEN?: string;
   DISCORD_CHANNEL_ID?: string;
+  // News sync (Discord тред комментариев <-> Telegram пост новости).
+  DS_GUILD_ID?: string;
+  DS_NEWS_CHANNEL_ID?: string;
+  /** Канал публикации новостей (посты). */
+  TG_NEWS_CHANNEL_ID?: string;
+  /** Группа обсуждения, привязанная к каналу (комментарии). */
+  TG_NEWS_DISCUSSION_ID?: string;
 }
 
 interface TelegramUser {
@@ -37,6 +44,9 @@ interface TelegramMessage {
   caption?: string;
   chat?: { id?: number; type?: string };
   reply_to_message?: { message_id?: number };
+  /** Пост канала, автоматически пересланный в привязанную группу обсуждения. */
+  is_automatic_forward?: boolean;
+  forward_origin?: { message_id?: number; chat?: { id?: number } };
   photo?: TelegramFileMeta[];
   document?: TelegramFileMeta;
   video?: TelegramFileMeta;
@@ -48,6 +58,8 @@ interface TelegramMessage {
 interface TelegramUpdate {
   message?: TelegramMessage;
   edited_message?: TelegramMessage;
+  /** Пост в канале (новостной канал) приходит отдельным типом. */
+  channel_post?: TelegramMessage;
 }
 
 interface DiscordAttachmentPayload {
@@ -58,6 +70,19 @@ interface DiscordAttachmentPayload {
 
 const WEBHOOK_PATH = "/telegram/webhook";
 const BRIDGE_PATH = "/bridge/ds-to-tg";
+const NEWS_INGEST_PATH = "/bridge/news-ingest";
+const NEWS_PUBLISH_PATH = "/bridge/news-publish";
+const THREAD_COMMENT_PATH = "/bridge/discord-thread-comment";
+
+// Русские строки интерфейса — менять только вместе с ТЗ.
+const NEWS_THREAD_PREFIX = "💬 Обсуждение: ";
+const NEWS_THREAD_BUTTON = "💬 Обсудить в Discord";
+const NEWS_THREAD_TITLE_MAX = 50;
+const NEWS_TITLE_MAX = 100;
+const NEWS_EXCERPT_MAX = 300;
+const DEFAULT_NEWS_AUTHOR = "Администрация";
+const THREAD_AUTO_ARCHIVE_SECONDS = 10080;
+const THREAD_AUTO_ARCHIVE_FALLBACK = 1440;
 
 const TG_API_BASE = "https://api.telegram.org";
 const TG_FILE_BASE = "https://api.telegram.org/file";
@@ -260,12 +285,27 @@ async function sendDiscordText(
   content: string,
   referenceMessageId?: string
 ): Promise<string | null> {
-  const token = env.DS_BOT_TOKEN;
   const channelId = env.DISCORD_CHANNEL_ID;
 
-  if (typeof token !== "string" || token.length === 0 ||
-      typeof channelId !== "string" || channelId.length === 0) {
-    console.error("tg-bridge: DS_BOT_TOKEN / DISCORD_CHANNEL_ID is not configured");
+  if (typeof channelId !== "string" || channelId.length === 0) {
+    console.error("tg-bridge: DISCORD_CHANNEL_ID is not configured");
+    return null;
+  }
+
+  return sendDiscordMessageTo(env, channelId, content, referenceMessageId);
+}
+
+/** Отправка в произвольный канал/тред (новости используют свой канал). */
+async function sendDiscordMessageTo(
+  env: Env,
+  channelId: string,
+  content: string,
+  referenceMessageId?: string
+): Promise<string | null> {
+  const token = env.DS_BOT_TOKEN;
+
+  if (typeof token !== "string" || token.length === 0) {
+    console.error("tg-bridge: DS_BOT_TOKEN is not configured");
     return null;
   }
 
@@ -334,14 +374,30 @@ async function sendDiscordMedia(
   fileId: string,
   referenceMessageId?: string
 ): Promise<string | null> {
-  const token = env.DS_BOT_TOKEN;
   const channelId = env.DISCORD_CHANNEL_ID;
+
+  if (typeof channelId !== "string" || channelId.length === 0) {
+    console.error("tg-bridge: DISCORD_CHANNEL_ID is not configured");
+    return null;
+  }
+
+  return sendDiscordMediaTo(env, channelId, content, fileId, referenceMessageId);
+}
+
+/** Медиа в произвольный канал/тред. */
+async function sendDiscordMediaTo(
+  env: Env,
+  channelId: string,
+  content: string,
+  fileId: string,
+  referenceMessageId?: string
+): Promise<string | null> {
+  const token = env.DS_BOT_TOKEN;
   const tgToken = env.TG_BOT_TOKEN;
 
   if (typeof token !== "string" || token.length === 0 ||
-      typeof channelId !== "string" || channelId.length === 0 ||
       typeof tgToken !== "string" || tgToken.length === 0) {
-    console.error("tg-bridge: Discord/Telegram token or channel is not configured");
+    console.error("tg-bridge: Discord/Telegram token is not configured");
     return null;
   }
 
@@ -447,6 +503,23 @@ async function handleWebhook(request: Request, env: Env): Promise<Response> {
     return json({ ok: false, reason: "invalid_json" }, 400);
   }
 
+  const newsChatId = (env.TG_NEWS_CHANNEL_ID ?? "").trim();
+  // Группа обсуждения задаётся отдельно; без неё комментарии идут в канал.
+  const explicitDiscussionId = (env.TG_NEWS_DISCUSSION_ID ?? "").trim();
+
+  // Пост в канале новостей: только новость. В основной чат он НЕ пересылается.
+  if (update.channel_post) {
+    const post = update.channel_post;
+    if (post.from?.is_bot) {
+      return json({ ok: true, ignored: "bot_message" });
+    }
+    if (newsChatId.length === 0 || String(post.chat?.id ?? "") !== newsChatId) {
+      return json({ ok: true, ignored: "unknown_channel" });
+    }
+    const result = await ingestFromTelegramPost(env, post);
+    return json({ ok: true, routed: "news_post", ...result });
+  }
+
   const message = update.message || update.edited_message;
   if (!message) {
     return json({ ok: true, skipped: true });
@@ -456,6 +529,45 @@ async function handleWebhook(request: Request, env: Env): Promise<Response> {
   // Telegram -> Discord -> Telegram).
   if (message.from?.is_bot) {
     return json({ ok: true, ignored: "bot_message" });
+  }
+
+  const chatId = String(message.chat?.id ?? "");
+  const inNewsChat = newsChatId.length > 0 && chatId === newsChatId;
+  const inDiscussion =
+    explicitDiscussionId.length > 0 && chatId === explicitDiscussionId;
+
+  // Автопересылка поста канала в привязанную группу обсуждения.
+  // В группе у копии может быть свой message_id, отличный от id поста в
+  // канале, поэтому запоминаем соответствие: ответ на копию должен попадать
+  // в тот же тред Discord.
+  if (inDiscussion && message.is_automatic_forward) {
+    const originId = message.forward_origin?.message_id;
+    if (typeof originId === "number" && typeof message.message_id === "number") {
+      const mapping = await safeFirst<{ discord_thread_id: string }>(
+        env,
+        "SELECT discord_thread_id FROM news_threads WHERE telegram_post_message_id = ?",
+        String(originId)
+      );
+      if (mapping) {
+        await safeRun(
+          env,
+          "INSERT OR REPLACE INTO message_map_tg_to_ds " +
+            "(telegram_message_id, discord_message_id, created_at, discord_thread_id) " +
+            "VALUES (?, ?, ?, ?)",
+          String(message.message_id),
+          String(originId),
+          nowSeconds(),
+          mapping.discord_thread_id
+        );
+        console.log(
+          "news: linked auto-forward",
+          message.message_id,
+          "->",
+          originId
+        );
+      }
+    }
+    return json({ ok: true, ignored: "automatic_forward" });
   }
 
   const text = typeof message.text === "string"
@@ -495,6 +607,39 @@ async function handleWebhook(request: Request, env: Env): Promise<Response> {
     ? `${escapeMarkdown(tgUsername)} (${escapeMarkdown(mcNickname)})`
     : escapeMarkdown(tgUsername);
   const discordText = `**${displayName}**: ${text}`;
+
+  // --- News comments (новые ветки маршрутизации, основной чат не затрагивают).
+  // 1) ответ на пост новости -> тред новости в Discord;
+  // 2) ответ на пересланный комментарий -> ответ в том же треде.
+  const newsReplyToId = message.reply_to_message?.message_id;
+  if (typeof newsReplyToId === "number") {
+    const routed = await routeNewsReply(
+      env,
+      message,
+      discordText,
+      newsReplyToId
+    );
+    if (routed) {
+      return json({ ok: true, routed });
+    }
+    // Ответ в новостном чате/обсуждении на неизвестное сообщение: в основной
+    // чат его отправлять нельзя, иначе обсуждение утечёт в игровой чат.
+    if (inDiscussion || inNewsChat) {
+      return json({ ok: true, ignored: "unmatched_news_reply" });
+    }
+  }
+
+  // Группа обсуждения: только ответы (выше). Обычная переписка сюда не
+  // публикуется как новость и не уходит в игровой чат.
+  if (inDiscussion) {
+    return json({ ok: true, ignored: "news_discussion_chat" });
+  }
+
+  // Новый пост в новостном чате (супергруппа/обсуждение) — это новость.
+  if (inNewsChat) {
+    const result = await ingestFromTelegramPost(env, message);
+    return json({ ok: true, routed: "news_post", ...result });
+  }
 
   // Reply-тред: ищем Discord-сообщение, на которое ответили в Telegram.
   // Проверяем ОБЕ таблицы: ответ может быть на сообщение, которое бот переслал
@@ -785,6 +930,979 @@ async function handleDsToTg(request: Request, env: Env): Promise<Response> {
   return json({ ok: true });
 }
 
+// ---------------------------------------------------------------- News sync
+//
+// Новость живёт в трёх местах: строка `news`, пост в Discord и пост в Telegram.
+// `news_threads` связывает их, чтобы комментарии ходили в обе стороны:
+//   DS-тред -> TG (ответ на пост новости)
+//   TG-ответ на пост -> DS-тред
+//   TG-ответ на комментарий -> DS-ответ на зеркало этого комментария
+//
+// Все запросы к новым таблицам идут через safeFirst/safeRun: если миграция
+// 002_news_threads.sql ещё не применена, основной чат продолжает работать,
+// а новостные роуты просто отвечают ошибкой.
+
+interface NewsThreadRow {
+  news_id: string;
+  discord_thread_id: string;
+  discord_post_message_id: string;
+  telegram_post_message_id: string;
+  title: string;
+  created_at: number;
+}
+
+interface NewsRecord {
+  id: string;
+  title: string;
+  body: string;
+  image_url: string | null;
+  discord_message_id: string | null;
+  telegram_message_id: string | null;
+}
+
+interface NewsInput {
+  source: "discord" | "telegram" | "manual";
+  discordMessageId: string | null;
+  telegramMessageId: string | null;
+  author: string;
+  text: string;
+  title: string | null;
+  imageUrl: string | null;
+  tags: string[] | null;
+}
+
+function bridgeAuthorized(env: Env, request: Request): boolean {
+  if (typeof env.BRIDGE_SECRET !== "string" || env.BRIDGE_SECRET.length === 0) {
+    return true;
+  }
+  return request.headers.get("x-bridge-secret") === env.BRIDGE_SECRET;
+}
+
+async function safeFirst<T>(
+  env: Env,
+  sql: string,
+  ...bindings: unknown[]
+): Promise<T | null> {
+  try {
+    return await env.DB.prepare(sql).bind(...bindings).first<T>();
+  } catch (err) {
+    console.log("news: query skipped:", String(err));
+    return null;
+  }
+}
+
+async function safeRun(
+  env: Env,
+  sql: string,
+  ...bindings: unknown[]
+): Promise<boolean> {
+  try {
+    await env.DB.prepare(sql).bind(...bindings).run();
+    return true;
+  } catch (err) {
+    console.log("news: update skipped:", String(err));
+    return false;
+  }
+}
+
+function truncateChars(value: string, maxChars: number): string {
+  const chars = Array.from(value);
+  return chars.length <= maxChars ? value : chars.slice(0, maxChars).join("");
+}
+
+function nowSeconds(): number {
+  return Math.floor(Date.now() / 1000);
+}
+
+function newsTitleOf(text: string): string {
+  const firstLine = text.split("\n")[0].trim();
+  return truncateChars(firstLine.length > 0 ? firstLine : text.trim(), NEWS_TITLE_MAX);
+}
+
+/** Текст поста новости для зеркала (без разметки, обрезан под оба лимита). */
+function newsPostText(news: NewsRecord): string {
+  const title = news.title.trim();
+  const body = news.body.trim();
+  const text =
+    title.length > 0 && !body.startsWith(title)
+      ? `${title}\n\n${body}`
+      : body.length > 0
+        ? body
+        : title;
+  return truncateChars(text, 3800);
+}
+
+function newsThreadName(title: string): string {
+  return NEWS_THREAD_PREFIX + truncateChars(title.trim(), NEWS_THREAD_TITLE_MAX);
+}
+
+function discordThreadUrl(env: Env, threadId: string): string | null {
+  const guildId = (env.DS_GUILD_ID ?? "").trim();
+  if (guildId.length === 0) return null;
+  return `https://discord.com/channels/${guildId}/${threadId}`;
+}
+
+/**
+ * Чат для комментариев новостей.
+ *
+ * Посты публикуются в TG_NEWS_CHANNEL_ID, а обсуждение живёт в привязанной
+ * группе TG_NEWS_DISCUSSION_ID. Если переменная не задана (старая настройка),
+ * комментарии идут в сам канал — поведение остаётся рабочим.
+ */
+function newsDiscussionChatId(env: Env): string {
+  const discussion = (env.TG_NEWS_DISCUSSION_ID ?? "").trim();
+  if (discussion.length > 0) return discussion;
+  return (env.TG_NEWS_CHANNEL_ID ?? "").trim();
+}
+
+/** editMessageReplyMarkup не меняет текст поста, поэтому безопасен для чужих сообщений. */
+async function attachNewsButton(
+  env: Env,
+  chatId: string,
+  telegramMessageId: string,
+  url: string
+): Promise<void> {
+  const token = env.TG_BOT_TOKEN;
+  if (typeof token !== "string" || token.length === 0) return;
+
+  const messageId = Number(telegramMessageId);
+  if (!Number.isSafeInteger(messageId)) return;
+
+  try {
+    const response = await fetch(
+      `${TG_API_BASE}/bot${token}/editMessageReplyMarkup`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          chat_id: chatId,
+          message_id: messageId,
+          reply_markup: {
+            inline_keyboard: [[{ text: NEWS_THREAD_BUTTON, url }]],
+          },
+        }),
+      }
+    );
+
+    if (!response.ok) {
+      console.error(
+        "news: editMessageReplyMarkup failed:",
+        response.status,
+        await readTelegramDescription(response)
+      );
+    }
+  } catch (err) {
+    console.error("news: editMessageReplyMarkup error:", String(err));
+  }
+}
+
+async function fetchMessageThread(
+  env: Env,
+  channelId: string,
+  messageId: string
+): Promise<string | null> {
+  const token = env.DS_BOT_TOKEN;
+  if (typeof token !== "string" || token.length === 0) return null;
+
+  try {
+    const response = await fetch(
+      `${DISCORD_API_BASE}/channels/${channelId}/messages/${messageId}`,
+      { headers: { Authorization: `Bot ${token}` } }
+    );
+    if (!response.ok) return null;
+    const data = (await response.json()) as { thread?: { id?: string } };
+    return typeof data.thread?.id === "string" ? data.thread.id : null;
+  } catch {
+    return null;
+  }
+}
+
+async function createNewsThread(
+  env: Env,
+  channelId: string,
+  messageId: string,
+  title: string
+): Promise<string | null> {
+  const token = env.DS_BOT_TOKEN;
+  if (typeof token !== "string" || token.length === 0) {
+    console.error("news: DS_BOT_TOKEN is not configured");
+    return null;
+  }
+
+  const name = newsThreadName(title);
+
+  // POST /channels/{channel}/messages/{message}/threads — тред от поста новости.
+  // 10080 минут доступны не всем серверам, 1440 — безопасный запасной вариант.
+  for (const duration of [
+    THREAD_AUTO_ARCHIVE_SECONDS,
+    THREAD_AUTO_ARCHIVE_FALLBACK,
+  ]) {
+    try {
+      const response = await fetch(
+        `${DISCORD_API_BASE}/channels/${channelId}/messages/${messageId}/threads`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bot ${token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            name,
+            auto_archive_duration: duration,
+          }),
+        }
+      );
+
+      if (response.ok) {
+        const data = (await response.json()) as { id?: string };
+        if (typeof data.id === "string") return data.id;
+        return null;
+      }
+
+      const description = await readDiscordDescription(response);
+      // 160004: тред уже создан для этого сообщения — подхватываем его.
+      if (/already/i.test(description)) {
+        console.log("news: thread already exists; adopting");
+        return await fetchMessageThread(env, channelId, messageId);
+      }
+
+      console.error(
+        "news: thread create failed:",
+        response.status,
+        description,
+        `(auto_archive_duration=${duration})`
+      );
+
+      // 400 из-за длительности — пробуем меньшее значение, иначе выходим.
+      if (response.status !== 400) return null;
+    } catch (err) {
+      console.error("news: thread create error:", String(err));
+      return null;
+    }
+  }
+
+  return null;
+}
+
+/** Пост-картинка: Telegram сам скачивает файл по URL. */
+async function sendTelegramPhoto(
+  env: Env,
+  chatId: string,
+  photoUrl: string,
+  caption: string
+): Promise<string | null> {
+  const token = env.TG_BOT_TOKEN;
+  if (typeof token !== "string" || token.length === 0) return null;
+
+  try {
+    const response = await fetch(`${TG_API_BASE}/bot${token}/sendPhoto`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chat_id: chatId,
+        photo: photoUrl,
+        // 1024 — лимит caption; берём с запасом на экранирование.
+        caption: caption.substring(0, 1000),
+        parse_mode: "MarkdownV2",
+      }),
+    });
+
+    if (!response.ok) {
+      console.error(
+        "news: sendPhoto failed:",
+        response.status,
+        await readTelegramDescription(response)
+      );
+      return null;
+    }
+
+    const data = (await response.json()) as { result?: { message_id?: number } };
+    return data.result?.message_id ? String(data.result.message_id) : null;
+  } catch (err) {
+    console.error("news: sendPhoto error:", String(err));
+    return null;
+  }
+}
+
+/**
+ * Гарантирует, что у новости есть пост в Discord, пост в Telegram и тред.
+ * Для discord-источника пост в DS уже существует, для telegram — наоборот,
+ * недостающая сторона создаётся зеркалом.
+ */
+async function ensureNewsThread(
+  env: Env,
+  news: NewsRecord
+): Promise<NewsThreadRow | null> {
+  const dsChannelId = (env.DS_NEWS_CHANNEL_ID ?? "").trim();
+  const tgChannelId = (env.TG_NEWS_CHANNEL_ID ?? "").trim();
+  if (dsChannelId.length === 0 || tgChannelId.length === 0) {
+    console.error(
+      "news: DS_NEWS_CHANNEL_ID / TG_NEWS_CHANNEL_ID is not configured"
+    );
+    return null;
+  }
+
+  const existing = await safeFirst<NewsThreadRow>(
+    env,
+    "SELECT * FROM news_threads WHERE news_id = ?",
+    news.id
+  );
+  if (existing) {
+    // Повторный ingest: кнопка могла не примениться (бот не был админом) —
+    // пробуем снова, это дешёвая идемпотентная операция.
+    const url = discordThreadUrl(env, existing.discord_thread_id);
+    if (url) {
+      await attachNewsButton(env, tgChannelId, existing.telegram_post_message_id, url);
+    }
+    return existing;
+  }
+
+  let dsPostId = news.discord_message_id;
+  let tgPostId = news.telegram_message_id;
+
+  if (!dsPostId) {
+    dsPostId = await sendDiscordMessageTo(env, dsChannelId, newsPostText(news));
+    if (!dsPostId) return null;
+    await safeRun(
+      env,
+      "UPDATE news SET discord_message_id = ? WHERE id = ?",
+      dsPostId,
+      news.id
+    );
+  }
+
+  if (!tgPostId) {
+    const caption = escapeTelegramMarkdown(newsPostText(news));
+    tgPostId = news.image_url
+      ? await sendTelegramPhoto(env, tgChannelId, news.image_url, caption)
+      : null;
+    if (!tgPostId) {
+      tgPostId = await sendTelegramText(env, tgChannelId, caption);
+    }
+    if (!tgPostId) return null;
+    await safeRun(
+      env,
+      "UPDATE news SET telegram_message_id = ? WHERE id = ?",
+      tgPostId,
+      news.id
+    );
+  }
+
+  const threadId = await createNewsThread(env, dsChannelId, dsPostId, news.title);
+  if (!threadId) return null;
+
+  await safeRun(
+    env,
+    "INSERT OR IGNORE INTO news_threads " +
+      "(news_id, discord_thread_id, discord_post_message_id, telegram_post_message_id, title, created_at) " +
+      "VALUES (?, ?, ?, ?, ?, ?)",
+    news.id,
+    threadId,
+    dsPostId,
+    tgPostId,
+    news.title,
+    nowSeconds()
+  );
+
+  // Гонка двух ingest-ов: строку мог создать параллельный запрос.
+  const row = await safeFirst<NewsThreadRow>(
+    env,
+    "SELECT * FROM news_threads WHERE news_id = ?",
+    news.id
+  );
+  if (!row) return null;
+
+  const url = discordThreadUrl(env, row.discord_thread_id);
+  if (url) {
+    await attachNewsButton(env, tgChannelId, row.telegram_post_message_id, url);
+  }
+
+  return row;
+}
+
+async function findNewsId(
+  env: Env,
+  discordMessageId: string | null,
+  telegramMessageId: string | null
+): Promise<string | null> {
+  const conditions: string[] = [];
+  const bindings: string[] = [];
+
+  if (discordMessageId !== null) {
+    conditions.push("discord_message_id = ?");
+    bindings.push(discordMessageId);
+  }
+  if (telegramMessageId !== null) {
+    conditions.push("telegram_message_id = ?");
+    bindings.push(telegramMessageId);
+  }
+  if (conditions.length === 0) return null;
+
+  const row = await safeFirst<{ id: string }>(
+    env,
+    `SELECT id FROM news WHERE ${conditions.join(" OR ")} LIMIT 1`,
+    ...bindings
+  );
+  return row?.id ?? null;
+}
+
+async function loadNews(env: Env, newsId: string): Promise<NewsRecord | null> {
+  return safeFirst<NewsRecord>(
+    env,
+    "SELECT id, title, body, image_url, discord_message_id, telegram_message_id FROM news WHERE id = ?",
+    newsId
+  );
+}
+
+/**
+ * Общая часть для HTTP-роута и для постов, пришедших в Telegram-канал.
+ * Возвращает news_id (существующий или новый) и признак дубликата.
+ */
+async function ingestNews(
+  env: Env,
+  input: NewsInput
+): Promise<{ newsId: string | null; skipped: boolean }> {
+  const existingId = await findNewsId(
+    env,
+    input.discordMessageId,
+    input.telegramMessageId
+  );
+  if (existingId !== null) {
+    return { newsId: existingId, skipped: true };
+  }
+
+  const id = crypto.randomUUID();
+  // Новость-картинка без подписи: телом служит заголовок или «Новость».
+  const body =
+    input.text.trim().length > 0
+      ? input.text.trim()
+      : (input.title ?? "").trim() || "Новость";
+  const title = truncateChars(
+    (input.title ?? newsTitleOf(body)).trim() || newsTitleOf(body),
+    NEWS_TITLE_MAX
+  );
+  const tags =
+    input.tags ?? Array.from(new Set(body.match(/#[\wа-яё-]+/gi) ?? []));
+
+  try {
+    await env.DB.prepare(
+      "INSERT INTO news (" +
+        "id, date, title, excerpt, body, image_url, author, tags, pinned, source, " +
+        "discord_message_id, telegram_message_id" +
+        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    )
+      .bind(
+        id,
+        nowSeconds(),
+        title,
+        truncateChars(body, NEWS_EXCERPT_MAX),
+        body,
+        input.imageUrl,
+        input.author,
+        JSON.stringify(tags.map((tag) => tag.toLowerCase())),
+        0,
+        input.source,
+        input.discordMessageId,
+        input.telegramMessageId
+      )
+      .run();
+    return { newsId: id, skipped: false };
+  } catch (err) {
+    // Гонка двух ботов: UNIQUE-индекс по message_id решает, кто первый.
+    if (/UNIQUE constraint failed/i.test(String(err))) {
+      const racedId = await findNewsId(
+        env,
+        input.discordMessageId,
+        input.telegramMessageId
+      );
+      return { newsId: racedId, skipped: true };
+    }
+    console.error("news: insert failed:", String(err));
+    return { newsId: null, skipped: false };
+  }
+}
+
+/** Пост новости из Telegram-канала: новость + зеркало в Discord + тред. */
+async function ingestFromTelegramPost(
+  env: Env,
+  message: TelegramMessage
+): Promise<{ news_id?: string; discord_thread_id?: string | null; error?: string }> {
+  const text = (
+    typeof message.text === "string"
+      ? message.text
+      : typeof message.caption === "string"
+        ? message.caption
+        : ""
+  ).trim();
+
+  if (text.length === 0) return { error: "text_required" };
+
+  const author =
+    message.from?.username || message.from?.first_name || DEFAULT_NEWS_AUTHOR;
+
+  const result = await ingestNews(env, {
+    source: "telegram",
+    discordMessageId: null,
+    telegramMessageId:
+      typeof message.message_id === "number"
+        ? String(message.message_id)
+        : null,
+    author,
+    text,
+    title: newsTitleOf(text),
+    imageUrl: null,
+    tags: null,
+  });
+
+  if (result.newsId === null) return { error: "ingest_failed" };
+
+  const news = await loadNews(env, result.newsId);
+  const thread = news ? await ensureNewsThread(env, news) : null;
+
+  return {
+    news_id: result.newsId,
+    discord_thread_id: thread?.discord_thread_id ?? null,
+  };
+}
+
+/**
+ * Ответ в Telegram на пост новости или на пересланный комментарий.
+ * Возвращает метку маршрута либо null — тогда работает старый reply-логика.
+ */
+async function routeNewsReply(
+  env: Env,
+  message: TelegramMessage,
+  discordText: string,
+  replyToId: number
+): Promise<string | null> {
+  const direct = await safeFirst<{
+    discord_thread_id: string;
+    discord_post_message_id: string;
+  }>(
+    env,
+    "SELECT discord_thread_id, discord_post_message_id FROM news_threads " +
+      "WHERE telegram_post_message_id = ?",
+    String(replyToId)
+  );
+
+  const fileId = extractTelegramFileId(message);
+
+  const deliver = async (
+    threadId: string,
+    referenceId?: string
+  ): Promise<string | null> => {
+    const send = (ref?: string): Promise<string | null> =>
+      fileId
+        ? sendDiscordMediaTo(env, threadId, discordText, fileId, ref)
+        : sendDiscordMessageTo(env, threadId, discordText, ref);
+
+    // Если Discord отверг ссылку на исходное сообщение — доставляем без неё,
+    // иначе комментарий потеряется.
+    const first = await send(referenceId);
+    if (first) return first;
+    return referenceId ? send(undefined) : null;
+  };
+
+  const remember = async (threadId: string, sentId: string): Promise<void> => {
+    if (typeof message.message_id !== "number") return;
+    await safeRun(
+      env,
+      "INSERT OR REPLACE INTO message_map_tg_to_ds " +
+        "(telegram_message_id, discord_message_id, created_at, discord_thread_id) " +
+        "VALUES (?, ?, ?, ?)",
+      String(message.message_id),
+      sentId,
+      nowSeconds(),
+      threadId
+    );
+  };
+
+  if (direct?.discord_thread_id) {
+    // В треде все сообщения уже «под» постом новости: ссылка на сообщение
+    // из родительского канала Discord не примет, поэтому шлём без неё.
+    const sentId = await deliver(direct.discord_thread_id);
+    if (sentId) {
+      await remember(direct.discord_thread_id, sentId);
+      return "news_thread_direct";
+    }
+    return null;
+  }
+
+  // Вложенный ответ: на комментарий, который мы переслали в Telegram.
+  const nested = await safeFirst<{
+    discord_message_id: string;
+    discord_thread_id: string | null;
+  }>(
+    env,
+    "SELECT discord_message_id, discord_thread_id FROM message_map_tg_to_ds " +
+      "WHERE telegram_message_id = ? AND discord_thread_id IS NOT NULL",
+    String(replyToId)
+  );
+
+  if (nested?.discord_thread_id) {
+    // Строка могла появиться из автопересылки поста канала в группу:
+    // тогда discord_message_id — это пост новости, а не комментарий.
+    const isPost = await safeFirst<{ news_id: string }>(
+      env,
+      "SELECT news_id FROM news_threads WHERE discord_post_message_id = ?",
+      nested.discord_message_id
+    );
+
+    const sentId = await deliver(
+      nested.discord_thread_id,
+      isPost ? undefined : nested.discord_message_id
+    );
+    if (sentId) {
+      await remember(nested.discord_thread_id, sentId);
+      return "news_thread_nested";
+    }
+    return null;
+  }
+
+  return null;
+}
+
+// POST /bridge/news-ingest — новость из Discord/Telegram.
+async function handleNewsIngest(
+  request: Request,
+  env: Env
+): Promise<Response> {
+  if (!bridgeAuthorized(env, request)) {
+    return json({ ok: false, reason: "unauthorized" }, 401);
+  }
+
+  let raw: Record<string, unknown>;
+  try {
+    const parsed = (await request.json()) as unknown;
+    if (typeof parsed !== "object" || parsed === null) {
+      return json({ ok: false, reason: "invalid_json" }, 400);
+    }
+    raw = parsed as Record<string, unknown>;
+  } catch {
+    return json({ ok: false, reason: "invalid_json" }, 400);
+  }
+
+  const source = raw.source;
+  if (source !== "discord" && source !== "telegram" && source !== "manual") {
+    return json({ ok: false, reason: "invalid_source" }, 400);
+  }
+
+  const text = typeof raw.text === "string" ? raw.text.trim() : "";
+  const imageUrl = typeof raw.image_url === "string" ? raw.image_url : null;
+  const discordMessageId = normalizeId(raw.discord_message_id);
+  const telegramMessageId = normalizeId(raw.telegram_message_id);
+
+  // Текст обязателен, кроме случая «новость-картинка без подписи».
+  if (text.length === 0 && imageUrl === null) {
+    return json({ ok: false, reason: "text_required" }, 400);
+  }
+  if (discordMessageId === null && telegramMessageId === null) {
+    return json({ ok: false, reason: "message_id_required" }, 400);
+  }
+
+  const result = await ingestNews(env, {
+    source,
+    discordMessageId,
+    telegramMessageId,
+    author:
+      typeof raw.author === "string" && raw.author.trim().length > 0
+        ? raw.author.trim()
+        : DEFAULT_NEWS_AUTHOR,
+    text,
+    title: typeof raw.title === "string" ? raw.title : null,
+    imageUrl,
+    tags: Array.isArray(raw.tags)
+      ? raw.tags.filter((tag): tag is string => typeof tag === "string")
+      : null,
+  });
+
+  if (result.newsId === null) {
+    return json({ ok: false, reason: "ingest_failed" }, 500);
+  }
+
+  // Тред нужен и для дубликата: повторный вызов мог прийти после сбоя.
+  const news = await loadNews(env, result.newsId);
+  const thread = news ? await ensureNewsThread(env, news) : null;
+
+  console.log(
+    "news-ingest:",
+    JSON.stringify({
+      source,
+      news_id: result.newsId,
+      skipped: result.skipped,
+      thread: thread?.discord_thread_id ?? null,
+    })
+  );
+
+  return json({
+    ok: true,
+    news_id: result.newsId,
+    ...(result.skipped ? { skipped: true } : {}),
+    ...(thread
+      ? {
+          discord_thread_id: thread.discord_thread_id,
+          telegram_post_message_id: thread.telegram_post_message_id,
+        }
+      : {}),
+  });
+}
+
+/**
+ * Комментарий в Telegram: сначала reply на пост новости, при отказе
+ * (пост не привязан к группе обсуждения, сообщение удалено) — без reply,
+ * чтобы комментарий не потерялся.
+ */
+async function sendNewsComment(
+  env: Env,
+  chatId: string,
+  caption: string,
+  replyToMessageId: string,
+  attachments: DiscordAttachmentPayload[]
+): Promise<string | null> {
+  const attempts: Array<string | undefined> = [replyToMessageId, undefined];
+
+  for (const replyId of attempts) {
+    let sent: string | null = null;
+
+    if (attachments.length > 0) {
+      for (let index = 0; index < attachments.length; index += 1) {
+        const id = await sendTelegramMedia(
+          env,
+          chatId,
+          attachments[index],
+          index === 0 ? caption : undefined,
+          replyId
+        );
+        if (id) sent = id;
+      }
+    }
+
+    if (!sent) {
+      sent = await sendTelegramText(env, chatId, caption, replyId);
+    }
+
+    if (sent) return sent;
+  }
+
+  return null;
+}
+
+// POST /bridge/news-publish — публикация новости с готовым тредом и постом в TG.
+// Отличается от /bridge/news-ingest контрактом ответа: вызывающая сторона
+// сразу получает id треда и id поста в Telegram (или ошибку, если не вышло).
+async function handleNewsPublish(
+  request: Request,
+  env: Env
+): Promise<Response> {
+  if (!bridgeAuthorized(env, request)) {
+    return json({ ok: false, reason: "unauthorized" }, 401);
+  }
+
+  let raw: Record<string, unknown>;
+  try {
+    const parsed = (await request.json()) as unknown;
+    if (typeof parsed !== "object" || parsed === null) {
+      return json({ ok: false, reason: "invalid_json" }, 400);
+    }
+    raw = parsed as Record<string, unknown>;
+  } catch {
+    return json({ ok: false, reason: "invalid_json" }, 400);
+  }
+
+  const source = raw.source;
+  if (source !== "discord" && source !== "telegram" && source !== "manual") {
+    return json({ ok: false, reason: "invalid_source" }, 400);
+  }
+
+  const text = typeof raw.text === "string" ? raw.text.trim() : "";
+  const title = typeof raw.title === "string" ? raw.title.trim() : "";
+  const imageUrl = typeof raw.image_url === "string" ? raw.image_url : null;
+  const discordMessageId = normalizeId(raw.discord_message_id);
+  const telegramMessageId = normalizeId(raw.telegram_message_id);
+
+  if (text.length === 0 && title.length === 0 && imageUrl === null) {
+    return json({ ok: false, reason: "text_required" }, 400);
+  }
+  if (discordMessageId === null && telegramMessageId === null) {
+    return json({ ok: false, reason: "message_id_required" }, 400);
+  }
+
+  const result = await ingestNews(env, {
+    source,
+    discordMessageId,
+    telegramMessageId,
+    author:
+      typeof raw.author === "string" && raw.author.trim().length > 0
+        ? raw.author.trim()
+        : DEFAULT_NEWS_AUTHOR,
+    text,
+    title: title.length > 0 ? title : null,
+    imageUrl,
+    tags: Array.isArray(raw.tags)
+      ? raw.tags.filter((tag): tag is string => typeof tag === "string")
+      : null,
+  });
+
+  if (result.newsId === null) {
+    return json({ ok: false, reason: "publish_failed" }, 500);
+  }
+
+  const news = await loadNews(env, result.newsId);
+  const thread = news ? await ensureNewsThread(env, news) : null;
+
+  if (!thread) {
+    return json(
+      { ok: false, reason: "thread_failed", news_id: result.newsId },
+      500
+    );
+  }
+
+  console.log(
+    "news-publish:",
+    JSON.stringify({
+      source,
+      news_id: result.newsId,
+      skipped: result.skipped,
+      thread: thread.discord_thread_id,
+      tg_post: thread.telegram_post_message_id,
+    })
+  );
+
+  return json({
+    ok: true,
+    news_id: result.newsId,
+    discord_thread_id: thread.discord_thread_id,
+    telegram_post_message_id: thread.telegram_post_message_id,
+    ...(result.skipped ? { skipped: true } : {}),
+  });
+}
+
+// POST /bridge/discord-thread-comment — комментарий из треда новости.
+async function handleDiscordThreadComment(
+  request: Request,
+  env: Env
+): Promise<Response> {
+  if (!bridgeAuthorized(env, request)) {
+    return json({ ok: false, reason: "unauthorized" }, 401);
+  }
+
+  let raw: Record<string, unknown>;
+  try {
+    const parsed = (await request.json()) as unknown;
+    if (typeof parsed !== "object" || parsed === null) {
+      return json({ ok: false, reason: "invalid_json" }, 400);
+    }
+    raw = parsed as Record<string, unknown>;
+  } catch {
+    return json({ ok: false, reason: "invalid_json" }, 400);
+  }
+
+  const threadId = normalizeId(raw.thread_id);
+  const commentId = normalizeId(raw.comment_id);
+  if (threadId === null || commentId === null) {
+    return json({ ok: false, reason: "invalid_request" }, 400);
+  }
+
+  const text = typeof raw.text === "string" ? raw.text : "";
+  const attachments: DiscordAttachmentPayload[] = Array.isArray(raw.attachments)
+    ? (raw.attachments as unknown[])
+        .filter(
+          (item): item is DiscordAttachmentPayload =>
+            typeof item === "object" && item !== null
+        )
+        .filter((item) => typeof item.url === "string" && item.url!.length > 0)
+    : [];
+
+  if (text.trim().length === 0 && attachments.length === 0) {
+    return json({ ok: true, skipped: true });
+  }
+
+  const mapping = await safeFirst<{ telegram_post_message_id: string }>(
+    env,
+    "SELECT telegram_post_message_id FROM news_threads WHERE discord_thread_id = ?",
+    threadId
+  );
+  if (!mapping) {
+    // Не наш тред (обсуждение игры, тикеты и т.п.) — молча игнорируем.
+    return json({ ok: false, reason: "unknown_thread" }, 404);
+  }
+
+  // Комментарии идут в группу обсуждения, а не в канал публикации.
+  const tgChatId = newsDiscussionChatId(env);
+  if (tgChatId.length === 0) {
+    return json({ ok: false, reason: "tg_discussion_not_configured" }, 500);
+  }
+
+  const nick =
+    (typeof raw.author_nick === "string" && raw.author_nick.trim()) ||
+    (typeof raw.author === "string" && raw.author.trim()) ||
+    "Игрок";
+
+  // Формат из ТЗ: цитата с ником. В MarkdownV2 `>` — служебный символ,
+  // поэтому он добавляется как разметка, а не экранируется.
+  const caption =
+    `> **${escapeTelegramMarkdown(nick.trim())}**: ` +
+    escapeTelegramMarkdown(text.trim());
+
+  const sentId = await sendNewsComment(
+    env,
+    tgChatId,
+    caption,
+    mapping.telegram_post_message_id,
+    attachments
+  );
+
+  if (!sentId) {
+    return json({ ok: false, reason: "telegram_send_failed" });
+  }
+
+  // Прямое соответствие: комментарий DS -> сообщение TG.
+  await safeRun(
+    env,
+    "INSERT OR REPLACE INTO message_map_ds_to_tg " +
+      "(discord_message_id, telegram_message_id, created_at) VALUES (?, ?, ?)",
+    commentId,
+    sentId,
+    nowSeconds()
+  );
+
+  // Обратное соответствие с контекстом треда — для вложенных ответов TG -> DS.
+  await safeRun(
+    env,
+    "INSERT OR REPLACE INTO message_map_tg_to_ds " +
+      "(telegram_message_id, discord_message_id, created_at, discord_thread_id) " +
+      "VALUES (?, ?, ?, ?)",
+    sentId,
+    commentId,
+    nowSeconds(),
+    threadId
+  );
+
+  console.log(
+    "thread-comment:",
+    JSON.stringify({ thread: threadId, comment: commentId, tg: sentId })
+  );
+
+  // `telegram_comment_id` — имя поля из ТЗ; `telegram_message_id` оставлено
+  // рядом, чтобы не ломать уже задеплоенный HF-listener.
+  return json({
+    ok: true,
+    telegram_comment_id: sentId,
+    telegram_message_id: sentId,
+  });
+}
+
+function normalizeId(value: unknown): string | null {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  if (typeof value === "number" && Number.isSafeInteger(value)) {
+    return String(value);
+  }
+  return null;
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     // CORS preflight.
@@ -795,7 +1913,14 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname;
 
-    if (path !== WEBHOOK_PATH && path !== BRIDGE_PATH) {
+    const knownPaths = [
+      WEBHOOK_PATH,
+      BRIDGE_PATH,
+      NEWS_INGEST_PATH,
+      NEWS_PUBLISH_PATH,
+      THREAD_COMMENT_PATH,
+    ];
+    if (!knownPaths.includes(path)) {
       return json({ error: "not_found" }, 404);
     }
     if (request.method !== "POST") {
@@ -804,6 +1929,15 @@ export default {
 
     if (path === BRIDGE_PATH) {
       return handleDsToTg(request, env);
+    }
+    if (path === NEWS_INGEST_PATH) {
+      return handleNewsIngest(request, env);
+    }
+    if (path === NEWS_PUBLISH_PATH) {
+      return handleNewsPublish(request, env);
+    }
+    if (path === THREAD_COMMENT_PATH) {
+      return handleDiscordThreadComment(request, env);
     }
     return handleWebhook(request, env);
   },

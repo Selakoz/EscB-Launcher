@@ -61,6 +61,7 @@ internal sealed class LauncherConfig
             build.Id = build.Id?.Trim() ?? string.Empty;
             build.Name = string.IsNullOrWhiteSpace(build.Name) ? build.Id : build.Name.Trim();
             build.McVersion = build.McVersion?.Trim() ?? string.Empty;
+            build.VersionProfile = build.VersionProfile?.Trim() ?? string.Empty;
             build.Version = string.IsNullOrWhiteSpace(build.Version) ? "0" : build.Version.Trim();
             build.ClientZipUrl = build.ClientZipUrl?.Trim() ?? string.Empty;
 
@@ -105,6 +106,7 @@ internal sealed class LauncherConfig
                 build.Id = build.Id?.Trim() ?? string.Empty;
                 build.Name = string.IsNullOrWhiteSpace(build.Name) ? build.Id : build.Name.Trim();
                 build.McVersion = build.McVersion?.Trim() ?? string.Empty;
+                build.VersionProfile = build.VersionProfile?.Trim() ?? string.Empty;
                 build.Version = string.IsNullOrWhiteSpace(build.Version) ? "0" : build.Version.Trim();
                 build.ClientZipUrl = build.ClientZipUrl?.Trim() ?? string.Empty;
 

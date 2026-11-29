@@ -1,0 +1,3 @@
+# Локальные значения для `npx wrangler dev` (не коммитить реальные секреты).
+BRIDGE_SECRET=change-me
+R2_PUBLIC_URL=https://news-media.example.com

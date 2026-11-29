@@ -27,10 +27,8 @@ DS_NEWS_CHANNEL_ID = "1233818221421924354"
 TG_NEWS_CHANNEL_ID = "-1003164874846"
 TG_NEWS_DISCUSSION_ID = "-1006011267247"
 
-# DISCORD_CHANNEL_ID намеренно НЕ объявлен здесь: он хранится как Secret
-# (Dashboard -> Settings -> Variables and Secrets), секреты деплой не затирает.
-# Если задать его как Variable в Dashboard, следующий `wrangler deploy`
-# перезапишет его пустым значением из [vars].
+# DISCORD_CHANNEL_ID теперь объявлен в [vars] выше: ID канала TG -> DS.
+# Раньше он был Secret; при деплое значение из [vars] его перезапишет.
 
 # Secrets (set via Cloudflare Dashboard: Workers -> escapebook-tg-bridge -> Settings -> Variables and Secrets):
 # - TG_BOT_TOKEN       : Bot API token (отправка в Telegram, getFile для медиа)

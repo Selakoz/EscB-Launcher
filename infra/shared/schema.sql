@@ -54,5 +54,60 @@ CREATE TABLE IF NOT EXISTS message_map_ds_to_tg (
 CREATE TABLE IF NOT EXISTS message_map_tg_to_ds (
     telegram_message_id TEXT PRIMARY KEY,
     discord_message_id  TEXT NOT NULL,
-    created_at          INTEGER NOT NULL
+    created_at          INTEGER NOT NULL,
+    -- Заполняется только для комментариев новостей: позволяет вложенным
+    -- ответам Telegram попадать в тот же тред Discord.
+    -- Существующая база: infra/news-sync/migrations/002_news_threads.sql.
+    discord_thread_id   TEXT
 );
+
+-- News Sync: лента сайта + комментарии Discord/Telegram.
+-- Полная схема и одноразовая миграция старой таблицы `news`
+-- (published_at / is_pinned): infra/news-sync/schema.sql и
+-- infra/news-sync/migrations/001_legacy_news.sql. Держите в синхроне.
+CREATE TABLE IF NOT EXISTS news (
+    id                  TEXT PRIMARY KEY,
+    date                INTEGER NOT NULL,
+    title               TEXT NOT NULL,
+    excerpt             TEXT NOT NULL,
+    body                TEXT NOT NULL,
+    image_url           TEXT,
+    author              TEXT NOT NULL,
+    tags                TEXT NOT NULL DEFAULT '[]',
+    pinned              INTEGER NOT NULL DEFAULT 0,
+    source              TEXT NOT NULL CHECK (source IN ('discord', 'telegram', 'manual')),
+    discord_message_id  TEXT UNIQUE,
+    telegram_message_id TEXT UNIQUE
+);
+
+CREATE INDEX IF NOT EXISTS idx_news_feed ON news(pinned DESC, date DESC);
+CREATE INDEX IF NOT EXISTS idx_news_source ON news(source);
+
+CREATE TABLE IF NOT EXISTS news_comments (
+    id        TEXT PRIMARY KEY,
+    news_id   TEXT NOT NULL,
+    author    TEXT NOT NULL,
+    text      TEXT NOT NULL,
+    date      INTEGER NOT NULL,
+    source    TEXT NOT NULL CHECK (source IN ('discord', 'telegram')),
+    thread_id TEXT,
+    FOREIGN KEY (news_id) REFERENCES news (id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_news_comments_news ON news_comments(news_id, date ASC);
+CREATE INDEX IF NOT EXISTS idx_news_comments_thread ON news_comments(thread_id);
+
+-- News Sync: тред обсуждения новости (Discord) + её пост в Telegram.
+-- Существующая база: infra/news-sync/migrations/002_news_threads.sql.
+CREATE TABLE IF NOT EXISTS news_threads (
+    news_id                  TEXT PRIMARY KEY,
+    discord_thread_id        TEXT NOT NULL UNIQUE,
+    discord_post_message_id  TEXT NOT NULL UNIQUE,
+    telegram_post_message_id TEXT NOT NULL UNIQUE,
+    title                    TEXT NOT NULL,
+    created_at               INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_nt_thread ON news_threads(discord_thread_id);
+CREATE INDEX IF NOT EXISTS idx_nt_tg ON news_threads(telegram_post_message_id);
+CREATE INDEX IF NOT EXISTS idx_nt_ds_post ON news_threads(discord_post_message_id);

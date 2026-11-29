@@ -1,0 +1,43 @@
+name: Deploy escapebook-news
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "infra/news-worker/**"
+      - ".github/workflows/deploy-news-worker.yml"
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: infra/news-worker
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: infra/news-worker/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type check
+        run: npx tsc --noEmit
+
+      # BRIDGE_SECRET и R2_PUBLIC_URL задаются в Cloudflare Dashboard:
+      # deploy не должен затирать секреты значениями из репозитория.
+      - name: Deploy worker
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: infra/news-worker
+          command: deploy

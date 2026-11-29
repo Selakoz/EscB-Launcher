@@ -16,6 +16,10 @@ infra/
 ├── auth-worker/                # Worker: OTP-авторизация, HWID, баны (escapebook-auth)
 ├── telegram-bridge-worker/     # Worker: вебхук Telegram -> Discord (escapebook-tg-bridge)
 ├── discord-interactions-worker/# Worker: Discord slash-команды (escapebook-discord)
+├── news-worker/                # Worker: API новостей + приём из Discord/Telegram (escapebook-news)
+├── news-sync/                  # D1-схема News Sync и миграция старой news
+├── news-discord-bot/           # Node.js: Discord #news -> news-worker
+├── news-telegram-bot/          # Node.js: Telegram @escapebook_news -> news-worker
 ├── discord-listener/           # Python (Docker): Discord WS -> CF Worker -> Telegram
 ├── shared/
 │   └── schema.sql              # Схема базы данных D1
@@ -62,7 +66,8 @@ npx wrangler d1 execute escapebook-db --file=infra/shared/schema.sql
 npx wrangler d1 execute escapebook-db --file=infra/shared/schema.sql --local
 ```
 
-Схема создает таблицы: `players`, `devices`, `otp_codes`, `rate_limits`.
+Схема создает таблицы: `players`, `devices`, `otp_codes`, `rate_limits`,
+`news`, `news_comments`.
 
 ### 3.1. Миграция: tg_id/ds_id → TEXT (Snowflake fix)
 
@@ -209,9 +214,12 @@ https://escapebook-discord.<ваш-аккаунт>.workers.dev
 
 ## Шаг 7. discord-listener (Hugging Face Space)
 
-1. Создайте Space: **huggingface.co/new-space → Docker → blank**.
+1. Создайте Space: **huggingface.co/new-space**. Бесплатный аккаунт даёт только
+   **ZeroGPU** (переключение на `cpu-basic` требует PRO), поэтому выберите
+   **Gradio** как SDK — на ZeroGPU приложение обязано содержать
+   `@spaces.GPU`-обработчик, зарегистрированный в Gradio.
 2. Скопируйте файлы из `infra/discord-listener/` в корень Space
-   (`Dockerfile`, `main.py`, `requirements.txt`, `.dockerignore`).
+   (`app.py`, `requirements.txt`; `README.md` с `sdk: gradio` и `app_file: app.py`).
 3. В настройках Space (Settings → Variables and secrets) задайте переменные
    окружения:
 
@@ -229,9 +237,57 @@ https://escapebook-discord.<ваш-аккаунт>.workers.dev
 4. В Discord Developer Portal → ваше приложение → **Bot** включите
    **Message Content Intent** (без него бот не увидит текст сообщений).
 
-5. Space автоматически соберет Docker-образ и запустит `app.py`, который
-   слушает Discord WebSocket и пересылает события через
-   `POST <AUTH_WORKER_URL>/bridge/ds-to-tg` в CF Worker → Telegram.
+5. Space запустит `app.py`: Discord-клиент в фоновом потоке пересылает события
+   через `POST <AUTH_WORKER_URL>/bridge/ds-to-tg` в CF Worker → Telegram, а
+   главный поток занимает Gradio на порту `7860`. Порт обязателен: без него HF
+   через 30 минут гасит контейнер (`Launch timed out, workload was not
+   healthy`), и DS→TG перестаёт работать при исправном воркере. Gradio также
+   отдаёт страницу статуса моста (`discord_ready`).
+
+   Проверка: вкладка **Logs** в Space — строки `✅ Discord bot is ready`,
+   `* Running on local URL: http://0.0.0.0:7860`
+   (см. `GITHUB_SETUP.md`, раздел 17).
+
+## 7.1. News Sync (Discord + Telegram + сайт)
+
+Новости из Discord и Telegram попадают в отдельный воркер
+`escapebook-news`, который пишет их в D1 (`news`, `news_comments`) и R2
+(`news-media`), а сайт читает через `GET /api/news`.
+
+1. Создайте бакет R2 и включите публичный доступ:
+
+   ```powershell
+   npx wrangler r2 bucket create news-media
+   ```
+
+2. Примените схему (для существующей старой таблицы `news` сначала выполните
+   `infra/news-sync/migrations/001_legacy_news.sql`):
+
+   ```powershell
+   npx wrangler d1 execute escapebook-db --remote --file=infra/news-sync/schema.sql
+   ```
+
+3. Задайте `BRIDGE_SECRET` и `R2_PUBLIC_URL` (Secret) для воркера
+   `escapebook-news`, затем задеплойте:
+
+   ```powershell
+   cd infra/news-worker
+   npm ci
+   npx wrangler deploy
+   ```
+
+4. Запустите ботов `infra/news-discord-bot` и `infra/news-telegram-bot`
+   через PM2 или Docker.
+
+> Обсуждения новостей (тред Discord ↔ пост Telegram) можно вести через
+> `telegram-bridge-worker` + HF listener — роуты `/bridge/news-ingest` и
+> `/bridge/discord-thread-comment`, таблица `news_threads`. Держите включённым
+> только один путь публикации: Node-боты **или** listener. Подробности —
+> `GITHUB_SETUP.md`, раздел **16.7**.
+
+Полные переменные, роуты и команды — в `GITHUB_SETUP.md`, раздел **16**.
+`GET /api/news` в `escapebook-auth` сохранён для обратной совместимости и
+читает ту же таблицу через алиасы `date AS published_at`, `pinned AS is_pinned`.
 
 ## 8. Привязки и ошибки доставки OTP
 

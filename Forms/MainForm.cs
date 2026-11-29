@@ -123,13 +123,11 @@ internal sealed class MainForm : BaseDarkForm
     {
         base.OnDpiChanged(e);
 
-        // WinForms rescales the form frame and the TableLayoutPanel-based
-        // layout automatically. Point-sized fonts follow the monitor DPI, so
-        // text stays readable at 200% (192 DPI) instead of being shrunk by a
-        // second manual font pass. Only the manually centred overlays need a
-        // nudge, because they are positioned from pixel sizes.
-        CenterBanner();
+        // WinForms has already rescaled the form and its layout tree at this
+        // point. Only the two overlays positioned from pixel sizes need a nudge;
+        // everything else is laid out by TableLayoutPanel/anchors.
         PositionSecretToast();
+        PositionVersionLabel();
     }
 
     private void BuildLayout()
@@ -165,13 +163,26 @@ internal sealed class MainForm : BaseDarkForm
         }
 
         // ---- 1. Banner (centered horizontally, 380x95 => 4:1) ----
-        var bannerHost = new Panel
+        // The banner sits in the middle cell of a 3x3 grid whose outer rows and
+        // columns are equal percentages, so WinForms centres the fixed-size
+        // image itself. No 96-DPI pixel maths is left to drift to the left edge
+        // at 200% scaling.
+        var bannerHost = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
             Height = 105,
             BackColor = Theme.Background,
-            Margin = new Padding(0, 0, 0, 8)
+            Margin = new Padding(0, 0, 0, 8),
+            ColumnCount = 3,
+            RowCount = 3,
+            Padding = Padding.Empty
         };
+        bannerHost.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
+        bannerHost.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        bannerHost.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
+        bannerHost.RowStyles.Add(new RowStyle(SizeType.Percent, 50f));
+        bannerHost.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        bannerHost.RowStyles.Add(new RowStyle(SizeType.Percent, 50f));
 
         _bannerBox = new PictureBox
         {
@@ -180,9 +191,10 @@ internal sealed class MainForm : BaseDarkForm
             BackColor = Theme.Background,
             Margin = Padding.Empty,
             Padding = Padding.Empty,
+            Anchor = AnchorStyles.None,
             Image = Branding.LoadBanner()
         };
-        bannerHost.Controls.Add(_bannerBox);
+        bannerHost.Controls.Add(_bannerBox, 1, 1);
         Add(bannerHost, new RowStyle(SizeType.Absolute, 105f));
 
         // ---- 2. Card: nickname + build version ----
@@ -301,7 +313,13 @@ internal sealed class MainForm : BaseDarkForm
         Add(card, new RowStyle(SizeType.AutoSize));
 
         // ---- 3. Flexible spacer ----
-        Add(new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty }, new RowStyle(SizeType.Percent, 100f));
+        Add(
+            new Panel
+            {
+                Dock = DockStyle.Fill,
+                Margin = Padding.Empty
+            },
+            new RowStyle(SizeType.Percent, 100f));
 
         // ---- 4. Settings button ----
         var buttonRow = new TableLayoutPanel
@@ -367,7 +385,7 @@ internal sealed class MainForm : BaseDarkForm
             _websiteButton.Invalidate();
         };
         _websiteButton.Click += WebsiteButton_Click;
-        _toolTip.SetToolTip(_websiteButton, DefaultWebsiteUrl);
+        SetToolTip(_websiteButton, DefaultWebsiteUrl);
         buttonRow.Controls.Add(_websiteButton, 1, 0);
 
         // ---- Auth area (right side of the settings row) ----
@@ -396,10 +414,13 @@ internal sealed class MainForm : BaseDarkForm
             BorderSize = 1,
             ForeColor = Theme.Text,
             Margin = new Padding(8, 0, 0, 0),
+            // FlowLayoutPanel positions the buttons; the anchor documents that
+            // they belong to the top-right auth area.
+            Anchor = AnchorStyles.Top | AnchorStyles.Right,
             Visible = false
         };
         _profileButton.Click += (_, _) => ShowProfileMenu();
-        _toolTip.SetToolTip(_profileButton, "Ваш аккаунт");
+        SetToolTip(_profileButton, "Ваш аккаунт");
         authArea.Controls.Add(_profileButton);
 
         // Embedded Assets/ds.png icon (cached); null -> 🎮 glyph fallback below.
@@ -417,10 +438,11 @@ internal sealed class MainForm : BaseDarkForm
             HoverBackColor = Color.FromArgb(103, 115, 250),
             PressedBackColor = Color.FromArgb(70, 82, 220),
             ForeColor = Theme.Text,
-            Margin = new Padding(8, 0, 0, 0)
+            Margin = new Padding(8, 0, 0, 0),
+            Anchor = AnchorStyles.Top | AnchorStyles.Right
         };
         _authDsButton.Click += AuthDiscord_Click;
-        _toolTip.SetToolTip(_authDsButton, "Авторизоваться через Discord");
+        SetToolTip(_authDsButton, "Авторизоваться через Discord");
         authArea.Controls.Add(_authDsButton);
 
         // Embedded Assets/tg.png icon (cached); null -> ✈️ glyph fallback below.
@@ -439,10 +461,11 @@ internal sealed class MainForm : BaseDarkForm
             HoverBackColor = Color.FromArgb(120, 162, 255),
             PressedBackColor = Color.FromArgb(70, 118, 230),
             ForeColor = Theme.Text,
-            Margin = new Padding(8, 0, 0, 0)
+            Margin = new Padding(8, 0, 0, 0),
+            Anchor = AnchorStyles.Top | AnchorStyles.Right
         };
         _authTgButton.Click += AuthTelegram_Click;
-        _toolTip.SetToolTip(_authTgButton, "Авторизоваться через Telegram");
+        SetToolTip(_authTgButton, "Авторизоваться через Telegram");
         authArea.Controls.Add(_authTgButton);
 
         buttonRow.Controls.Add(authArea, 2, 0);
@@ -477,7 +500,10 @@ internal sealed class MainForm : BaseDarkForm
             CornerRadius = 14,
             ShowPlayIcon = true,
             ForeColor = Theme.Text,
-            Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Top
+            // The main action lives in the last (bottom) row: Left|Right keeps it
+            // full-width and Bottom pins it to the window's bottom-right corner
+            // instead of letting a rescaled location drift upwards.
+            Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Bottom
         };
         _playButton.Click += PlayButton_Click;
         _playButton.Margin = Padding.Empty;
@@ -494,6 +520,10 @@ internal sealed class MainForm : BaseDarkForm
             BackColor = Theme.Surface,
             ForeColor = Theme.Success,
             Font = new Font("Segoe UI", 9f, FontStyle.Bold),
+            // Overlay positioned relative to the bottom edge by
+            // PositionSecretToast(); anchoring it to the bottom keeps that
+            // offset when only the window width changes.
+            Anchor = AnchorStyles.Bottom | AnchorStyles.Left,
             Visible = false
         };
         ContentArea.Controls.Add(_secretToastLabel);
@@ -502,7 +532,6 @@ internal sealed class MainForm : BaseDarkForm
         _secretToastTimer = new System.Windows.Forms.Timer { Interval = 4000 };
         _secretToastTimer.Tick += (_, _) => HideSecretToast();
 
-        CenterBanner();
         PositionSecretToast();
         AddVersionLabel();
     }
@@ -548,12 +577,30 @@ internal sealed class MainForm : BaseDarkForm
             BackColor = Color.Transparent,
             Font = new Font("Segoe UI", 8f),
             Anchor = AnchorStyles.Bottom | AnchorStyles.Left,
-            Location = new Point(6, ClientSize.Height - 20),
             Margin = Padding.Empty
         };
 
         Controls.Add(_versionLabel);
         _versionLabel.BringToFront();
+
+        // Positioned from the actual (DPI-scaled) client height instead of a
+        // 96-DPI coordinate captured before the window was scaled.
+        PositionVersionLabel();
+    }
+
+    /// <summary>
+    /// Keeps the version marker in the bottom-left corner after resize/DPI
+    /// changes without relying on an absolute pre-scaling Location.
+    /// </summary>
+    private void PositionVersionLabel()
+    {
+        if (_versionLabel is null)
+            return;
+
+        _versionLabel.Left = LogicalToDeviceUnits(6);
+        _versionLabel.Top = Math.Max(
+            0,
+            ClientSize.Height - _versionLabel.Height - LogicalToDeviceUnits(4));
     }
 
     /// <summary>
@@ -571,31 +618,11 @@ internal sealed class MainForm : BaseDarkForm
         table.Height = Math.Max(minHeight, viewport.Height);
     }
 
-    /// <summary>
-    /// Keeps the banner strictly centered horizontally and vertically.
-    /// The banner's parent is the padded layout table, so the form-relative centre is
-    /// converted into the parent's coordinate space.
-    /// </summary>
-    private void CenterBanner()
-    {
-        if (_bannerBox is null || _bannerBox.Parent is not Control host)
-            return;
-
-        // Exact horizontal centre relative to the form's client area.
-        int leftOnForm = (this.ClientSize.Width - _bannerBox.Width) / 2;
-
-        // Convert from form coordinates into the host's coordinate space.
-        int hostOffsetX = host.PointToScreen(Point.Empty).X - this.PointToScreen(Point.Empty).X;
-
-        _bannerBox.Left = leftOnForm - hostOffsetX;
-        _bannerBox.Top = Math.Max(0, (host.ClientSize.Height - _bannerBox.Height) / 2);
-    }
-
     protected override void OnResize(EventArgs e)
     {
         base.OnResize(e);
-        CenterBanner();
         PositionSecretToast();
+        PositionVersionLabel();
     }
 
     /// <summary>
@@ -630,8 +657,16 @@ internal sealed class MainForm : BaseDarkForm
     {
         base.OnShown(e);
 
-        // Re-centre after the window has its final size/font scaling.
-        CenterBanner();
+        // The bootstrapper (or updater/shortcut) starts this EXE while the
+        // browser, Discord or another app may still own the foreground window.
+        // Windows can then place the launcher lower in the Z-order, so grab the
+        // foreground once the window is actually shown.
+        ForceForeground();
+
+        // The banner is centred by its TableLayoutPanel cell; after the window
+        // has its final size/font scaling only the overlays need repositioning.
+        PositionSecretToast();
+        PositionVersionLabel();
 
         // Non-blocking session check: upgrades the UI to "authorized" when a
         // valid session for this machine exists.
@@ -652,6 +687,36 @@ internal sealed class MainForm : BaseDarkForm
     }
 
     // -------------------------------------------------------- authorization
+
+    /// <summary>
+    /// Brings the freshly shown launcher to the foreground even when another
+    /// process (browser, Discord, ...) currently owns the foreground window.
+    /// A plain Activate() can be ignored because of the Windows foreground lock,
+    /// so the window briefly claims TopMost — a Z-order change Windows always
+    /// honours — and releases it immediately. The launcher therefore behaves
+    /// like a normal application afterwards and never stays on top.
+    /// </summary>
+    private void ForceForeground()
+    {
+        if (IsDisposed || !IsHandleCreated)
+            return;
+
+        try
+        {
+            if (WindowState == FormWindowState.Minimized)
+                WindowState = FormWindowState.Normal;
+
+            TopMost = true;   // briefly steal the foreground / Z-order
+            TopMost = false;  // immediately return to normal window behaviour
+            Activate();
+            BringToFront();
+        }
+        catch (Exception ex)
+        {
+            // A focus quirk must never prevent the launcher from opening.
+            AppLog.Error("ForceForeground", ex);
+        }
+    }
 
     /// <summary>
     /// Loads the saved session and validates it against the current HWID
@@ -773,15 +838,15 @@ internal sealed class MainForm : BaseDarkForm
 
         if (authorized)
         {
-            _toolTip.SetToolTip(_playButton, string.Empty);
-            _toolTip.SetToolTip(_buildsBox, string.Empty);
+            SetToolTip(_playButton, string.Empty);
+            SetToolTip(_buildsBox, string.Empty);
             SetStatus("Готов к запуску", Theme.Muted);
         }
         else
         {
             const string hint = "Сначала авторизуйтесь через Telegram или Discord";
-            _toolTip.SetToolTip(_playButton, hint);
-            _toolTip.SetToolTip(_buildsBox, hint);
+            SetToolTip(_playButton, hint);
+            SetToolTip(_buildsBox, hint);
             SetStatus("Не авторизовано — войдите через Telegram или Discord", Theme.Warning);
         }
 
@@ -889,7 +954,29 @@ internal sealed class MainForm : BaseDarkForm
     {
         _lblAuthStatus.Text = text;
         _lblAuthStatus.ForeColor = color;
-        _toolTip.SetToolTip(_lblAuthStatus, tooltip);
+        SetToolTip(_lblAuthStatus, tooltip);
+    }
+
+    /// <summary>
+    /// Sets a tooltip without letting a WinForms ToolTip handle-creation
+    /// failure escape as an unhandled UI-thread exception. WinForms can throw a
+    /// NullReferenceException from <c>ToolTip.CreateHandle</c> when the first
+    /// SetToolTip call arrives from a focus event while the form is still
+    /// starting up; the launcher must never show an error dialog for that.
+    /// </summary>
+    private void SetToolTip(Control control, string text)
+    {
+        if (IsDisposed || control.IsDisposed)
+            return;
+
+        try
+        {
+            _toolTip.SetToolTip(control, text);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("ToolTip", ex);
+        }
     }
 
     /// <summary>
@@ -907,17 +994,17 @@ internal sealed class MainForm : BaseDarkForm
 
         if (_nicknameValid)
         {
-            _toolTip.SetToolTip(_nickBox, string.Empty);
+            SetToolTip(_nickBox, string.Empty);
         }
         else if (nickname.Length > 0)
         {
-            _toolTip.SetToolTip(
+            SetToolTip(
                 _nickBox,
                 "Никнейм: 3–16 символов (A-Z, a-z, 0-9, _)");
         }
         else
         {
-            _toolTip.SetToolTip(_nickBox, "Введите никнейм");
+            SetToolTip(_nickBox, "Введите никнейм");
         }
     }
 
@@ -1843,26 +1930,94 @@ internal sealed class MainForm : BaseDarkForm
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
-        _lifetimeCts.Cancel();
+        // Closing must never crash the launcher: a settings flush or a resource
+        // disposal during shutdown may fail (locked file, deleted folder, a
+        // cancelled token already disposed). Log it and close anyway.
+        try
+        {
+            // Force focus away from any active control (like the nickname
+            // TextBox) before the form starts disposing its children. A control
+            // that is mid-disposal throws NullReferenceException when its Text
+            // is read. Defensive inner try: a validation hiccup must never skip
+            // the settings save below.
+            try
+            {
+                this.ActiveControl = null;
+                this.Validate();
+            }
+            catch (Exception ex)
+            {
+                AppLog.Error("Ошибка при снятии фокуса перед закрытием формы", ex);
+            }
 
-        _settings.Nickname = _nickBox.Text.Trim();
-        _session.Save();
+            _lifetimeCts.Cancel();
 
-        base.OnFormClosing(e);
+            // Null-safe nickname read: the TextBox may already be partially
+            // disposed when the user closes the window while it has focus.
+            // Isolated so a failed read can never skip the settings flush.
+            try
+            {
+                if (_nickBox is not null && !_nickBox.IsDisposed)
+                {
+                    string currentNickname = _nickBox.Text;
+
+                    string safeNickname = string.IsNullOrWhiteSpace(currentNickname)
+                        ? "Player"
+                        : currentNickname.Trim();
+
+                    _settings.Nickname = safeNickname;
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLog.Error("Ошибка при чтении никнейма перед закрытием формы", ex);
+            }
+
+            // Flush the debounced autosave so no nickname change is lost.
+            _session.Save();
+
+            base.OnFormClosing(e);
+        }
+        catch (Exception ex)
+        {
+            // Log silently: showing a MessageBox while the window is closing
+            // would block the exit and look like a second crash.
+            AppLog.Error("Ошибка при закрытии формы", ex);
+        }
+        finally
+        {
+            // The launcher must be able to exit even if cleanup failed.
+            e.Cancel = false;
+        }
     }
 
     protected override void Dispose(bool disposing)
     {
         if (disposing)
         {
-            SessionManager.AuthChanged -= SessionManager_AuthChanged;
-            _session.Dispose();
-            _lifetimeCts.Dispose();
-            _toolTip.Dispose();
-            _profileMenu?.Dispose();
-            _secretToastTimer?.Dispose();
+            try
+            {
+                SessionManager.AuthChanged -= SessionManager_AuthChanged;
+                _session.Dispose();
+                _lifetimeCts.Dispose();
+                _toolTip.Dispose();
+                _profileMenu?.Dispose();
+                _secretToastTimer?.Dispose();
+            }
+            catch (Exception ex)
+            {
+                // Same rule as OnFormClosing: log, never show a crash dialog.
+                AppLog.Error("Ошибка при освобождении ресурсов формы", ex);
+            }
         }
 
-        base.Dispose(disposing);
+        try
+        {
+            base.Dispose(disposing);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("Ошибка при освобождении ресурсов формы", ex);
+        }
     }
 }

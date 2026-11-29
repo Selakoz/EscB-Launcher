@@ -7,7 +7,9 @@
 // Routes:
 //   GET    /api/skins/:nickname.png    -> PNG bytes (default Steve if absent)
 //   GET    /api/skins/:nickname.json   -> CustomSkinLoader profile (see below)
+//   GET    /api/skins/textures/:file   -> CSL texture alias, same PNG bytes
 //   GET    /api/skins/:nickname/info   -> JSON metadata
+//   GET    /api/skins/:nickname/face.png -> 64x64 head preview (avatar)
 //   POST   /api/skins/upload           -> multipart/form-data, field "file"
 //   DELETE /api/skins                  -> removes the caller's skin
 //
@@ -67,13 +69,16 @@ const DEFAULT_SKIN_BASE64 =
 
 let defaultSkinBytes: Uint8Array | null = null;
 
-function getDefaultSkin(): Uint8Array {
-  if (defaultSkinBytes) return defaultSkinBytes;
-  const binary = atob(DEFAULT_SKIN_BASE64);
+function base64ToBytes(value: string): Uint8Array {
+  const binary = atob(value);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  defaultSkinBytes = bytes;
   return bytes;
+}
+
+function getDefaultSkin(): Uint8Array {
+  if (!defaultSkinBytes) defaultSkinBytes = base64ToBytes(DEFAULT_SKIN_BASE64);
+  return defaultSkinBytes;
 }
 
 function corsHeaders(origin: string | null): Headers {
@@ -218,6 +223,501 @@ function inspectPng(bytes: Uint8Array): PngCheck {
     };
   }
   return { ok: true, width, height };
+}
+
+// ---------------------------------------------------------------------------
+// Face previews
+//
+// The front of a Minecraft head is a fixed 8x8 patch at (8, 8) of the skin
+// texture, identical for 64x64 and legacy 64x32 skins. `/api/skins/<nick>/face.png`
+// serves that patch scaled up with nearest-neighbour sampling, so the site can
+// use it as an avatar without downloading the whole skin and cropping it in
+// the browser.
+//
+// Cloudflare Workers cannot run `canvas`, so the few PNG pieces needed here are
+// inlined: chunk parsing, unfiltering (filters 0-4), decompression through the
+// runtime `DecompressionStream`, and a minimal RGBA encoder. Only what skins
+// actually use is supported (8-bit, non-interlaced); anything else falls back
+// to the default Steve face instead of failing the request.
+// ---------------------------------------------------------------------------
+
+const FACE_CROP_X = 8;
+const FACE_CROP_Y = 8;
+const FACE_CROP_SIZE = 8;
+const FACE_SIZE = 64; // 8x8 patch scaled 8x, still tiny (< 1 KB PNG)
+// Stored skins are validated as 64x64/64x32 on upload; this only guards rows
+// written to D1 by other means, before any buffer is sized from the header.
+const MAX_SKIN_DIMENSION = 1024;
+// Faces change only when the player uploads a new skin, so they can be cached
+// far longer than the texture itself.
+const FACE_CACHE_CONTROL = "public, max-age=3600";
+
+// Precomputed crop of the bundled default skin, used only if the bundled skin
+// ever stops decoding. Keeps the avatar endpoint from ever returning an error.
+const DEFAULT_FACE_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAzElEQVR42u3VsQnCUBQF0OASthYuoNhZausGTmDnAgFdwCXcwNoNRFewUNBKnEAXMP9BPhIl58JtHz+HCynG/e6rze0ULQ8AAAAAAAAAAAAAAAAAAADwIavF9K9rAQAAAAAAAEA1QO5/9NcTfZ8FAAAAAAAAANWZLLfJlqdZsrmJ7kfvswAAAAAAAACgPsB+M092Pdgle789shrdj95nAQAAAAAAAMD3AI6Hc7LXyzOr0X0LAAAAAAAAAJoDGI56jdYCAAAAAAAAgNp5AztxmY7R1OilAAAAAElFTkSuQmCC";
+
+let defaultFacePromise: Promise<Uint8Array> | null = null;
+
+const PNG_CHANNELS: Record<number, number> = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 };
+
+interface DecodedPng {
+  width: number;
+  height: number;
+  // RGBA, 4 bytes per pixel.
+  data: Uint8Array;
+}
+
+interface PngHeader {
+  width: number;
+  height: number;
+  bitDepth: number;
+  colorType: number;
+  interlace: number;
+  palette: Uint8Array | null;
+  paletteAlpha: Uint8Array | null;
+  idat: Uint8Array[];
+}
+
+// Walks the chunk list and keeps only the chunks a skin crop needs. Ancillary
+// chunks (gAMA, sRGB, pHYs, ...) are skipped by their declared length.
+function parsePngChunks(bytes: Uint8Array): PngHeader {
+  const header: PngHeader = {
+    width: 0,
+    height: 0,
+    bitDepth: 0,
+    colorType: 0,
+    interlace: 0,
+    palette: null,
+    paletteAlpha: null,
+    idat: [],
+  };
+  let sawHeader = false;
+  let offset = PNG_SIGNATURE.length;
+
+  while (offset + 8 <= bytes.byteLength) {
+    const length = readUint32BE(bytes, offset);
+    const typeStart = offset + 4;
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + length;
+    if (dataEnd + 4 > bytes.byteLength) {
+      throw new Error("PNG chunk is truncated.");
+    }
+    const type = String.fromCharCode(
+      bytes[typeStart],
+      bytes[typeStart + 1],
+      bytes[typeStart + 2],
+      bytes[typeStart + 3],
+    );
+
+    if (type === "IHDR") {
+      if (length < 13) throw new Error("PNG IHDR chunk is too short.");
+      header.width = readUint32BE(bytes, dataStart);
+      header.height = readUint32BE(bytes, dataStart + 4);
+      header.bitDepth = bytes[dataStart + 8];
+      header.colorType = bytes[dataStart + 9];
+      header.interlace = bytes[dataStart + 12];
+      sawHeader = true;
+    } else if (type === "PLTE") {
+      header.palette = bytes.subarray(dataStart, dataEnd);
+    } else if (type === "tRNS") {
+      header.paletteAlpha = bytes.subarray(dataStart, dataEnd);
+    } else if (type === "IDAT") {
+      header.idat.push(bytes.subarray(dataStart, dataEnd));
+    } else if (type === "IEND") {
+      break;
+    }
+
+    offset = dataEnd + 4;
+  }
+
+  if (!sawHeader) throw new Error("PNG is missing the IHDR chunk.");
+  return header;
+}
+
+function concatBytes(parts: Uint8Array[]): Uint8Array {
+  let total = 0;
+  for (const part of parts) total += part.byteLength;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.byteLength;
+  }
+  return out;
+}
+
+// PNG data is a zlib stream; "deflate" in the Compression Streams API is the
+// zlib wrapper (not raw deflate), which is exactly what IDAT holds. The output
+// is capped at the size implied by IHDR: a hand-crafted 1 MB blob could
+// otherwise inflate to hundreds of MB before anything checks it.
+async function inflateZlib(bytes: Uint8Array, limit: number): Promise<Uint8Array> {
+  const stream = new Blob([toArrayBuffer(bytes)])
+    .stream()
+    .pipeThrough(new DecompressionStream("deflate"));
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > limit) {
+        await reader.cancel();
+        throw new Error("PNG image data is larger than its header declares.");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  return concatBytes(chunks);
+}
+
+async function deflateZlib(bytes: Uint8Array): Promise<Uint8Array> {
+  const stream = new Blob([toArrayBuffer(bytes)])
+    .stream()
+    .pipeThrough(new CompressionStream("deflate"));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+function paeth(a: number, b: number, c: number): number {
+  const p = a + b - c;
+  const pa = Math.abs(p - a);
+  const pb = Math.abs(p - b);
+  const pc = Math.abs(p - c);
+  if (pa <= pb && pa <= pc) return a;
+  return pb <= pc ? b : c;
+}
+
+// Reverses the per-scanline filters (0 None, 1 Sub, 2 Up, 3 Average, 4 Paeth).
+function unfilterPng(
+  raw: Uint8Array,
+  width: number,
+  height: number,
+  bytesPerPixel: number,
+): Uint8Array {
+  const stride = width * bytesPerPixel;
+  if (raw.byteLength < (stride + 1) * height) {
+    throw new Error("PNG image data is truncated.");
+  }
+
+  const out = new Uint8Array(stride * height);
+  let pos = 0;
+
+  for (let y = 0; y < height; y++) {
+    const filter = raw[pos++];
+    const rowStart = y * stride;
+    const prevStart = rowStart - stride;
+
+    for (let x = 0; x < stride; x++) {
+      const value = raw[pos++];
+      const a = x >= bytesPerPixel ? out[rowStart + x - bytesPerPixel] : 0;
+      const b = y > 0 ? out[prevStart + x] : 0;
+      const c = x >= bytesPerPixel && y > 0 ? out[prevStart + x - bytesPerPixel] : 0;
+
+      let restored: number;
+      switch (filter) {
+        case 0:
+          restored = value;
+          break;
+        case 1:
+          restored = value + a;
+          break;
+        case 2:
+          restored = value + b;
+          break;
+        case 3:
+          restored = value + ((a + b) >> 1);
+          break;
+        case 4:
+          restored = value + paeth(a, b, c);
+          break;
+        default:
+          throw new Error(`Unsupported PNG filter ${filter}.`);
+      }
+
+      out[rowStart + x] = restored & 0xff;
+    }
+  }
+
+  return out;
+}
+
+// Expands grayscale/RGB/palette pixels to RGBA so the crop has one code path.
+function pngToRgba(header: PngHeader, pixels: Uint8Array): Uint8Array {
+  const count = header.width * header.height;
+  const rgba = new Uint8Array(count * 4);
+  let src = 0;
+
+  for (let i = 0; i < count; i++) {
+    const dst = i * 4;
+
+    if (header.colorType === 0) {
+      const v = pixels[src];
+      src += 1;
+      rgba[dst] = v;
+      rgba[dst + 1] = v;
+      rgba[dst + 2] = v;
+      rgba[dst + 3] = 255;
+    } else if (header.colorType === 2) {
+      rgba[dst] = pixels[src];
+      rgba[dst + 1] = pixels[src + 1];
+      rgba[dst + 2] = pixels[src + 2];
+      rgba[dst + 3] = 255;
+      src += 3;
+    } else if (header.colorType === 3) {
+      const index = pixels[src];
+      src += 1;
+      const palette = header.palette;
+      if (palette && index * 3 + 2 < palette.byteLength) {
+        rgba[dst] = palette[index * 3];
+        rgba[dst + 1] = palette[index * 3 + 1];
+        rgba[dst + 2] = palette[index * 3 + 2];
+      }
+      const alpha = header.paletteAlpha;
+      rgba[dst + 3] =
+        alpha && index < alpha.byteLength ? alpha[index] : 255;
+    } else if (header.colorType === 4) {
+      const v = pixels[src];
+      rgba[dst] = v;
+      rgba[dst + 1] = v;
+      rgba[dst + 2] = v;
+      rgba[dst + 3] = pixels[src + 1];
+      src += 2;
+    } else {
+      rgba[dst] = pixels[src];
+      rgba[dst + 1] = pixels[src + 1];
+      rgba[dst + 2] = pixels[src + 2];
+      rgba[dst + 3] = pixels[src + 3];
+      src += 4;
+    }
+  }
+
+  return rgba;
+}
+
+async function decodeSkinPng(bytes: Uint8Array): Promise<DecodedPng> {
+  if (bytes.byteLength < 33) throw new Error("PNG is too small to be a skin.");
+  for (let i = 0; i < PNG_SIGNATURE.length; i++) {
+    if (bytes[i] !== PNG_SIGNATURE[i]) throw new Error("File is not a valid PNG.");
+  }
+
+  const header = parsePngChunks(bytes);
+
+  // Legacy 64x32 skins keep the face patch at the same coordinates; anything
+  // narrower is not a Minecraft skin.
+  if (
+    header.width < FACE_CROP_X + FACE_CROP_SIZE ||
+    header.height < FACE_CROP_Y + FACE_CROP_SIZE
+  ) {
+    throw new Error(`Skin is too small (${header.width}x${header.height}).`);
+  }
+  if (header.width > MAX_SKIN_DIMENSION || header.height > MAX_SKIN_DIMENSION) {
+    throw new Error(`Skin is too large (${header.width}x${header.height}).`);
+  }
+  if (header.bitDepth !== 8) {
+    throw new Error(`Unsupported PNG bit depth ${header.bitDepth}.`);
+  }
+  if (header.interlace !== 0) {
+    throw new Error("Interlaced PNG skins are not supported.");
+  }
+
+  const channels = PNG_CHANNELS[header.colorType];
+  if (!channels) {
+    throw new Error(`Unsupported PNG color type ${header.colorType}.`);
+  }
+  if (header.colorType === 3 && !header.palette) {
+    throw new Error("Indexed PNG skin is missing its palette.");
+  }
+  if (header.idat.length === 0) {
+    throw new Error("PNG has no IDAT data.");
+  }
+
+  const inflated = await inflateZlib(
+    concatBytes(header.idat),
+    (header.width * channels + 1) * header.height,
+  );
+  const pixels = unfilterPng(inflated, header.width, header.height, channels);
+
+  return {
+    width: header.width,
+    height: header.height,
+    data: pngToRgba(header, pixels),
+  };
+}
+
+// Nearest-neighbour enlargement: every source pixel becomes an 8x8 block, so
+// the result stays crisp instead of picking up anti-aliasing blur.
+function cropFace(decoded: DecodedPng): Uint8Array {
+  const scale = FACE_SIZE / FACE_CROP_SIZE;
+  const out = new Uint8Array(FACE_SIZE * FACE_SIZE * 4);
+  const row = new Uint8Array(FACE_SIZE * 4);
+
+  for (let y = 0; y < FACE_CROP_SIZE; y++) {
+    for (let x = 0; x < FACE_CROP_SIZE; x++) {
+      const src =
+        ((FACE_CROP_Y + y) * decoded.width + FACE_CROP_X + x) * 4;
+      const r = decoded.data[src];
+      const g = decoded.data[src + 1];
+      const b = decoded.data[src + 2];
+      const a = decoded.data[src + 3];
+
+      for (let sx = 0; sx < scale; sx++) {
+        const dst = (x * scale + sx) * 4;
+        row[dst] = r;
+        row[dst + 1] = g;
+        row[dst + 2] = b;
+        row[dst + 3] = a;
+      }
+    }
+
+    for (let sy = 0; sy < scale; sy++) {
+      out.set(row, (y * scale + sy) * FACE_SIZE * 4);
+    }
+  }
+
+  return out;
+}
+
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let bit = 0; bit < 8; bit++) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function writeUint32BE(bytes: Uint8Array, offset: number, value: number): void {
+  bytes[offset] = (value >>> 24) & 0xff;
+  bytes[offset + 1] = (value >>> 16) & 0xff;
+  bytes[offset + 2] = (value >>> 8) & 0xff;
+  bytes[offset + 3] = value & 0xff;
+}
+
+function crc32(bytes: Uint8Array, start: number, end: number): number {
+  let crc = 0xffffffff;
+  for (let i = start; i < end; i++) {
+    crc = CRC_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type: string, data: Uint8Array): Uint8Array {
+  const out = new Uint8Array(12 + data.byteLength);
+  writeUint32BE(out, 0, data.byteLength);
+  for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i) & 0xff;
+  out.set(data, 8);
+  writeUint32BE(out, 8 + data.byteLength, crc32(out, 4, 8 + data.byteLength));
+  return out;
+}
+
+// Encodes the 64x64 RGBA avatar. Rows of a pixel-art enlargement repeat
+// exactly, so the "Up" filter (2) turns most of the image into zero deltas and
+// deflate brings the PNG down to a few hundred bytes.
+async function encodeFacePng(rgba: Uint8Array): Promise<Uint8Array> {
+  const stride = FACE_SIZE * 4;
+  const filtered = new Uint8Array((stride + 1) * FACE_SIZE);
+
+  for (let y = 0; y < FACE_SIZE; y++) {
+    const rowStart = y * (stride + 1);
+    const srcStart = y * stride;
+
+    if (y === 0) {
+      filtered[rowStart] = 0;
+      filtered.set(rgba.subarray(srcStart, srcStart + stride), rowStart + 1);
+    } else {
+      filtered[rowStart] = 2;
+      for (let i = 0; i < stride; i++) {
+        filtered[rowStart + 1 + i] =
+          (rgba[srcStart + i] - rgba[srcStart - stride + i]) & 0xff;
+      }
+    }
+  }
+
+  const ihdr = new Uint8Array(13);
+  writeUint32BE(ihdr, 0, FACE_SIZE);
+  writeUint32BE(ihdr, 4, FACE_SIZE);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // color type: RGBA
+  ihdr[10] = 0; // compression: deflate
+  ihdr[11] = 0; // filter method: adaptive
+  ihdr[12] = 0; // interlace: none
+
+  const idat = await deflateZlib(filtered);
+
+  return concatBytes([
+    new Uint8Array(PNG_SIGNATURE),
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", idat),
+    pngChunk("IEND", new Uint8Array(0)),
+  ]);
+}
+
+// Default Steve avatar: cropped from the same bundled skin the .png endpoint
+// serves, so a missing skin looks identical in both places.
+function getDefaultFace(): Promise<Uint8Array> {
+  if (!defaultFacePromise) {
+    defaultFacePromise = (async () => {
+      try {
+        return await encodeFacePng(cropFace(await decodeSkinPng(getDefaultSkin())));
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        console.error(
+          `skins-worker: could not crop the bundled default skin (${reason}); using the bundled face`,
+        );
+        return base64ToBytes(DEFAULT_FACE_BASE64);
+      }
+    })();
+  }
+  return defaultFacePromise;
+}
+
+async function handleGetFace(nicknameRaw: string, env: Env): Promise<Response> {
+  const nickname = parseFaceNickname(nicknameRaw.replace(/\.png$/i, ""));
+
+  // Avatars back <img src> on the site: a malformed or unknown nickname gets
+  // the default face instead of an error, so a card never shows a broken image.
+  if (!nickname) {
+    return pngResponse(await getDefaultFace(), FACE_CACHE_CONTROL);
+  }
+
+  let skin: Uint8Array | null = null;
+  try {
+    const row = await env.DB.prepare("SELECT skin_data FROM skins WHERE nickname = ?")
+      .bind(nickname)
+      .first<{ skin_data: unknown }>();
+    if (row) {
+      const bytes = toBytes(row.skin_data);
+      if (bytes.byteLength > 0) skin = bytes;
+    }
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    console.error(`skins-worker: D1 face read failed for "${nickname}": ${reason}`);
+  }
+
+  if (skin) {
+    try {
+      return pngResponse(
+        await encodeFacePng(cropFace(await decodeSkinPng(skin))),
+        FACE_CACHE_CONTROL,
+      );
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      console.error(
+        `skins-worker: face crop failed for "${nickname}" (${reason}); serving default face`,
+      );
+    }
+  }
+
+  return pngResponse(await getDefaultFace(), FACE_CACHE_CONTROL);
 }
 
 type AuthResult =
@@ -420,6 +920,22 @@ function parseNickname(raw: string | null): string | null {
   return NICKNAME_RE.test(decoded) ? decoded : null;
 }
 
+// Face URLs come from the site's markup, where a stale or malformed nickname
+// must still render something. Accept anything nickname-shaped (a little wider
+// than the strict 3-16 rule so a typo still resolves to the default face), and
+// skip the D1 lookup entirely for anything else.
+const FACE_NICKNAME_RE = /^[A-Za-z0-9_]{1,64}$/;
+
+function parseFaceNickname(raw: string): string | null {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+  return FACE_NICKNAME_RE.test(decoded) ? decoded : null;
+}
+
 async function handleGetSkin(
   nicknameRaw: string,
   env: Env,
@@ -471,17 +987,20 @@ async function handleGetSkin(
   }
 }
 
-// Serves the CustomSkinLoader profile for `<nickname>.json`. Only existence
-// matters here: the actual pixels are fetched from the canonical `.png` URL.
+// Serves the CustomSkinLoader profile for `<nickname>.json`. The bundled
+// CustomSkinLoader 15.1 uses the CustomSkinAPI schema, where `skin` and `cape`
+// are plain strings (or null). A nested `{ url, model }` object makes Gson
+// fail with "Expected a string but was BEGIN_OBJECT at path $.skin", which
+// aborts skin loading entirely, so the response stays flat.
+//
+// `skin` must stay a RELATIVE filename: CSL 15.x concatenates the `root` from
+// its config with "textures/" and the value, so an absolute URL produces
+// ".../api/skins/textures/https://..." and the texture never loads.
 async function handleGetSkinJson(
   nicknameRaw: string,
   env: Env,
 ): Promise<Response> {
-  const cleanNickname = nicknameRaw.replace(/\.json$/i, "");
-
-  // Mirror the .png behaviour: never fail the game client. An unrecognised
-  // nickname is reported as "no skin" rather than as an error.
-  const nickname = parseNickname(cleanNickname);
+  const nickname = parseNickname(nicknameRaw.replace(/\.json$/i, ""));
   if (!nickname) {
     console.warn(`skins-worker: invalid nickname in .json request: "${nicknameRaw}"`);
     return cslJsonResponse({});
@@ -496,16 +1015,11 @@ async function handleGetSkinJson(
       return cslJsonResponse({});
     }
 
-    // CustomSkinLoader cannot resolve relative paths, so hand it the absolute
-    // canonical host rather than deriving the URL from the incoming request.
-    const pngUrl = `https://escapebook-skins.fireman777sasha.workers.dev/api/skins/${encodeURIComponent(nickname)}.png`;
-    return cslJsonResponse({
-      skin: {
-        url: pngUrl,
-        model: "default",
-      },
+    const cslResponse = {
+      skin: `${nickname}.png`, // Relative path, CSL will append this to the 'root' URL
       cape: null,
-    });
+    };
+    return cslJsonResponse(cslResponse);
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     console.error(`skins-worker: D1 json read failed for "${nickname}": ${reason}`);
@@ -753,6 +1267,25 @@ export default {
         }
 
         const fullPath = path.slice("/api/skins/".length);
+
+        // CustomSkinAPI resolves profile files against `root + "textures/"`.
+        // Alias that path to the same stored skin so both CSL and direct
+        // `/api/skins/<nick>.png` requests work.
+        if (/^textures\//i.test(fullPath)) {
+          const file = fullPath.slice("textures/".length);
+          if (!/\.png$/i.test(file)) {
+            return publicErrorResponse(404, "not_found", "Texture not found.");
+          }
+          return await handleGetSkin(file.slice(0, -".png".length), env);
+        }
+
+        // Avatar: /api/skins/<nickname>/face.png (a bare /face works too).
+        // Checked before the generic handlers so "face.png" is never mistaken
+        // for a nickname.
+        const faceMatch = /^(.+)\/face(?:\.png)?$/i.exec(fullPath);
+        if (faceMatch) {
+          return await handleGetFace(faceMatch[1], env);
+        }
 
         // Metadata: /api/skins/<nickname>/info
         if (/\/info$/i.test(fullPath)) {

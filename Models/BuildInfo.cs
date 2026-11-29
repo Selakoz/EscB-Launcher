@@ -13,6 +13,14 @@ internal sealed class BuildInfo
     [JsonPropertyName("mc_version")]
     public string McVersion { get; set; } = string.Empty;
 
+    /// <summary>
+    /// Exact folder name in <c>versions/</c> used by CmlLib (for example
+    /// <c>neoforge-21.1.256</c>). Empty means "use <see cref="McVersion"/>".
+    /// Internal only: never shown in the UI.
+    /// </summary>
+    [JsonPropertyName("version_profile")]
+    public string VersionProfile { get; set; } = string.Empty;
+
     [JsonPropertyName("version")]
     public string Version { get; set; } = "0";
 

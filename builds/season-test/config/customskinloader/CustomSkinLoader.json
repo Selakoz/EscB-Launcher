@@ -1,10 +1,32 @@
-{
-  "enable": true,
+﻿{
+  "version": "15.1",
+  "buildNumber": 41,
   "loadlist": [
     {
       "name": "EscapeBook",
       "type": "CustomSkinAPI",
       "root": "https://escapebook-skins.fireman777sasha.workers.dev/api/skins/"
+    },
+    {
+      "name": "Mojang",
+      "type": "MojangAPI",
+      "apiRoot": "https://api.mojang.com/",
+      "sessionRoot": "https://sessionserver.mojang.com/"
+    },
+    {
+      "name": "TLauncher",
+      "type": "ElyByAPI",
+      "root": "https://auth.tlauncher.org/skin/profile/texture/login/"
     }
   ]
+  "enableTransparentSkin": true,
+  "forceLoadAllTextures": true,
+  "enableCape": true,
+  "threadPoolSize": 8,
+  "enableLogStdOut": false,
+  "cacheExpiry": 1,
+  "forceUpdateSkull": false,
+  "enableLocalProfileCache": false,
+  "enableCacheAutoClean": false,
+  "forceDisableCache": true
 }

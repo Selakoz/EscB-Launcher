@@ -25,8 +25,11 @@ Desktop.ini
 
 # Infra (Cloudflare Workers / Node)
 infra/**/node_modules/
+infra/**/dist/
 infra/**/.wrangler/
 infra/**/.dev.vars
+infra/**/.env
+infra/news-discord-bot/data/
 
 # Test build artifacts (create-test-build.ps1)
 test-build/

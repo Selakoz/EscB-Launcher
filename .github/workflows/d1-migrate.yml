@@ -6,6 +6,7 @@ on:
     paths:
       - "infra/shared/schema.sql"
       - "infra/shared/migrations/**"
+      - "infra/news-sync/**"
       - ".github/workflows/d1-migrate.yml"
 
 jobs:
@@ -28,7 +29,9 @@ jobs:
         run: npm ci
 
       - name: Apply schema (idempotent CREATE TABLE IF NOT EXISTS)
-        run: npx wrangler d1 execute escapebook-db --remote --file=../shared/schema.sql
+        run: |
+          npx wrangler d1 execute escapebook-db --remote --file=../shared/schema.sql
+          npx wrangler d1 execute escapebook-db --remote --file=../news-sync/schema.sql
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

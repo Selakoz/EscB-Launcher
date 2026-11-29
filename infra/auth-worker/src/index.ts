@@ -61,6 +61,23 @@ interface SessionRow {
   is_valid: number;
 }
 
+interface MeRow {
+  ds_id: string | null;
+  tg_id: string | null;
+  mc_nickname: string;
+  expires_at: number;
+}
+
+interface NewsRow {
+  id: string;
+  title: string;
+  body: string;
+  image_url: string | null;
+  author: string | null;
+  published_at: number;
+  is_pinned: number;
+}
+
 // Session lifetime: 30 days. Session tokens are stored in the `sessions`
 // table so they can be validated later (GET /auth/validate).
 const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60;
@@ -77,8 +94,10 @@ const ROUTES: Record<string, string> = {
   "/auth/register-device": "POST",
   "/auth/links": "POST",
   "/auth/validate": "GET",
+  "/auth/me": "GET",
   "/auth/logout": "POST",
   "/auth/request-otp-discord": "POST",
+  "/api/news": "GET",
   "/admin/ban": "POST",
   "/admin/unban": "POST",
   "/admin/link": "POST",
@@ -728,9 +747,41 @@ async function handleValidate(request: Request, env: Env): Promise<Response> {
   }
 }
 
+// GET /auth/me — Authorization: Bearer <session_token>
+// Returns the public profile for a valid session. Tokens/IDs are never logged.
+async function handleMe(request: Request, env: Env): Promise<Response> {
+  const token = parseBearerToken(request);
+  if (token.length === 0) {
+    return json({ error: "invalid_or_expired_token" }, 401);
+  }
+
+  try {
+    const now = nowSeconds();
+    const session = await env.DB.prepare(
+      "SELECT ds_id, tg_id, mc_nickname, expires_at FROM sessions " +
+        "WHERE token = ? AND is_valid = 1 AND expires_at > ?"
+    )
+      .bind(token, now)
+      .first<MeRow>();
+
+    if (!session) {
+      return json({ error: "invalid_or_expired_token" }, 401);
+    }
+
+    return json({
+      nickname: session.mc_nickname,
+      ds_id: session.ds_id ?? null,
+      tg_id: session.tg_id ?? null,
+      expires_at: Number(session.expires_at),
+    });
+  } catch (err) {
+    // Never log the token or the returned IDs.
+    console.error("auth-worker: me lookup failed:", String(err));
+    return json({ error: "auth_unavailable" }, 503);
+  }
+}
+
 // POST /auth/logout — Authorization: Bearer <session_token>
-// Revokes the token immediately. Idempotent: an unknown token still returns
-// {ok:true} so a logout never fails on the client.
 async function handleLogout(request: Request, env: Env): Promise<Response> {
   const token = parseBearerToken(request);
   if (token.length === 0) {
@@ -752,6 +803,23 @@ async function handleLogout(request: Request, env: Env): Promise<Response> {
 }
 
 // POST /admin/ban — body: {mc_nickname, admin_key}
+// GET /api/news — public news feed, pinned items first, newest next.
+// Читает схему News Sync; алиасы сохраняют старый формат ответа для сайта.
+async function handleNews(env: Env): Promise<Response> {
+  try {
+    const result = await env.DB.prepare(
+      "SELECT id, title, body, image_url, author, " +
+        "date AS published_at, pinned AS is_pinned " +
+        "FROM news ORDER BY pinned DESC, date DESC LIMIT 50"
+    ).all<NewsRow>();
+    return json(result.results ?? []);
+  } catch (err) {
+    // Never log row contents; only the error class.
+    console.error("auth-worker: news query failed:", String(err));
+    return json({ error: "news_unavailable" }, 503);
+  }
+}
+
 async function handleBan(request: Request, env: Env): Promise<Response> {
   const body = await readJsonBody(request);
   if (!body) return fail("invalid_json", 400);
@@ -898,8 +966,12 @@ export default {
           return await handleRequestOtpDiscord(request, env);
         case "/auth/validate":
           return await handleValidate(request, env);
+        case "/auth/me":
+          return await handleMe(request, env);
         case "/auth/logout":
           return await handleLogout(request, env);
+        case "/api/news":
+          return await handleNews(env);
         case "/admin/ban":
           return await handleBan(request, env);
         case "/admin/unban":

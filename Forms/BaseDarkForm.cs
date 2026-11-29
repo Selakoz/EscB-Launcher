@@ -45,8 +45,11 @@ internal class BaseDarkForm : Form
         // baseline WinForms captures the current monitor DPI as the design
         // size, so a window created on a 125%/150% monitor would not grow
         // while point-sized fonts still would (tiny window, huge clipped text).
-        AutoScaleMode = AutoScaleMode.Dpi;
-        AutoScaleDimensions = new SizeF(96f, 96f);
+        // Every control below is authored at 96 DPI; WinForms scales both its
+        // Location and Size by the monitor factor, so no control may rely on
+        // unscaled pixel offsets after the first layout pass.
+        this.AutoScaleMode = AutoScaleMode.Dpi;
+        this.AutoScaleDimensions = new System.Drawing.SizeF(96F, 96F);
         ClientSize = clientSize;
         DoubleBuffered = true;
         KeyPreview = true;
@@ -124,18 +127,36 @@ internal class BaseDarkForm : Form
         };
         TitleBarPanel.Controls.Add(border);
 
-        _closeButton = CreateTitleButton("✕");
-        _closeButton.Click += (_, _) => Close();
-        TitleBarPanel.Controls.Add(_closeButton);
-        HookHover(_closeButton, Color.FromArgb(72, 32, 40));
+        // Window buttons live in a right-docked flow panel so WinForms itself
+        // lays out their (DPI-scaled) widths. The previous absolute pixel maths
+        // depended on the panel width being final, which is not guaranteed
+        // while the window is being rescaled at 125%/150%/200%.
+        var titleButtons = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Right,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            BackColor = Theme.Background,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty
+        };
 
         _minimizeButton = CreateTitleButton("—");
         _minimizeButton.Click += (_, _) => WindowState = FormWindowState.Minimized;
-        TitleBarPanel.Controls.Add(_minimizeButton);
+        titleButtons.Controls.Add(_minimizeButton);
         HookHover(_minimizeButton, Theme.SurfaceHover);
 
-        TitleBarPanel.Resize += (_, _) => RepositionTitleButtons();
-        RepositionTitleButtons();
+        _closeButton = CreateTitleButton("✕");
+        _closeButton.Click += (_, _) => Close();
+        titleButtons.Controls.Add(_closeButton);
+        HookHover(_closeButton, Color.FromArgb(72, 32, 40));
+
+        TitleBarPanel.Controls.Add(titleButtons);
+        // Keep the window buttons above the (opaque) title label: on narrow
+        // dialogs their bounds can overlap the label's 360-DIP box.
+        titleButtons.BringToFront();
         AllowMinimize = allowMinimize;
 
         MouseEventHandler dragHandler = (_, e) =>
@@ -158,8 +179,9 @@ internal class BaseDarkForm : Form
         set
         {
             _allowMinimize = value;
+            // Invisible controls are skipped by FlowLayoutPanel, so the close
+            // button keeps the right edge without any manual repositioning.
             _minimizeButton.Visible = value;
-            RepositionTitleButtons();
         }
     }
 
@@ -185,28 +207,12 @@ internal class BaseDarkForm : Form
         ForeColor = Theme.Muted,
         Font = Theme.Font(10f),
         Cursor = Cursors.Hand,
-        // Pinned to the right edge; RepositionTitleButtons below also keeps the
-        // gap between the two buttons correct after a DPI change.
+        // Flush against the title bar edges: FlowLayoutPanel honours Margin.
+        Margin = Padding.Empty,
+        // Pinned to the top-right corner of the title bar (the flow panel and
+        // its Dock=Right parent keep the button order intact at any DPI).
         Anchor = AnchorStyles.Top | AnchorStyles.Right
     };
-
-    protected override void OnDpiChanged(DpiChangedEventArgs e)
-    {
-        base.OnDpiChanged(e);
-
-        // WinForms has re-scaled the title bar row and the buttons by now; the
-        // pinned locations must be recomputed from the new actual widths.
-        RepositionTitleButtons();
-    }
-
-    private void RepositionTitleButtons()
-    {
-        // Use the buttons' actual (DPI-scaled) widths instead of the 96-DPI
-        // design constants so they stay pinned to the right edge at any scaling.
-        _closeButton.Location = new Point(Math.Max(0, TitleBarPanel.Width - _closeButton.Width), 0);
-        _minimizeButton.Location = new Point(
-            Math.Max(0, TitleBarPanel.Width - _closeButton.Width - _minimizeButton.Width), 0);
-    }
 
     private void HookHover(Label button, Color hoverBackColor)
     {

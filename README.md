@@ -129,14 +129,14 @@ dotnet publish EscapeBookBootstrapper/EscapeBookBootstrapper.csproj -c Release -
 | `discord_webhook_url` | Webhook для телеметрии. Пусто — телеметрия отключена. |
 | `banner_url` | Прямая ссылка на удалённый баннер. |
 | `banner_hash` | SHA-256 баннера (64 hex-символа). |
-| `builds[]` | Список сборок: `id`, `name`, `mc_version`, `version`, `client_zip_url`. |
+| `builds[]` | Список сборок: `id`, `name`, `mc_version`, `version_profile` (необязательно), `version`, `client_zip_url`. |
 | `optional_mods[]` | Доп. моды: `name`, `description`, `file_prefixes`, `enabled_by_default`. |
 
-В выпадающем списке версия сборки берётся из тега релиза в `client_zip_url`
-(`.../releases/download/vX.Y.Z/...`) и показывается автоматически, без ручного
-редактирования поля `version`. Поле `mc_version` **внутреннее**: оно нужно CmlLib
-для выбора версии игры и в интерфейсе не отображается. Если в URL нет тега
-релиза, используется `version`, а при его отсутствии — `v?`.
+В выпадающем списке показывается **только название сборки** (`name`), без версий
+и тегов. Поля `mc_version` и `version_profile` **внутренние**: они нужны CmlLib
+для выбора версии игры и в интерфейсе не отображаются. `version_profile` задаёт
+точное имя папки в `versions/` (например, `neoforge-21.1.256`); если оно пусто,
+используется `mc_version`.
 
 ### Поля user_settings.json
 

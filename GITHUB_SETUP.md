@@ -1030,7 +1030,9 @@ listener-ом и внешними вызовами.
 }
 ```
 
-Ответ: `{ok:true, telegram_message_id}` либо `404 {reason:"unknown_thread"}`
+Ответ: `{ok:true, telegram_comment_id, telegram_message_id}` (оба поля
+одинаковы: первое — из ТЗ, второе — для совместимости) либо
+`404 {reason:"unknown_thread"}`
 (тред не относится к новостям — сообщение игнорируется).
 
 Сообщение уходит в **группу обсуждения** `TG_NEWS_DISCUSSION_ID` ответом на пост
