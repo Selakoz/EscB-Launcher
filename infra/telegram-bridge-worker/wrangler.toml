@@ -14,7 +14,18 @@ database_id = "add53d51-046d-41b2-95bb-272610cb2814"
 # repository secret `TG_CHAT_ID` при деплое (см. шаг "Inject route config").
 # Формат: -1001234567890 (супергруппа). Пусто -> /bridge/ds-to-tg вернёт
 # {"ok":false,"reason":"tg_chat_id_not_configured"}.
+
 TG_CHAT_ID = "-1004439376746"
+DISCORD_CHANNEL_ID = "1288443900255535174"
+
+
+# News Sync: обсуждение новостей (тред Discord <-> пост Telegram).
+# Не секреты — ID каналов и сервера публичны. Деплой из Dashboard их затирает,
+# поэтому значения живут здесь, а не в Variables.
+DS_GUILD_ID = "1233021889757057085"
+DS_NEWS_CHANNEL_ID = "1233818221421924354"
+TG_NEWS_CHANNEL_ID = "-1003164874846"
+TG_NEWS_DISCUSSION_ID = "-1006011267247"
 
 # DISCORD_CHANNEL_ID намеренно НЕ объявлен здесь: он хранится как Secret
 # (Dashboard -> Settings -> Variables and Secrets), секреты деплой не затирает.
