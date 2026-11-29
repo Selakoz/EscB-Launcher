@@ -207,11 +207,38 @@ https://github.com/ВАШ_АККАУНТ/escapebook-launcher/releases/download/v
 
 Вставьте её в поле `client_zip_url` нужной сборки в `config.json`.
 
-Версия сборки в выпадающем списке лаунчера берётся из тега релиза в этой ссылке
-(`releases/download/vX.Y.Z/...`) — отдельно редактировать `version` не нужно:
-при смене тега в `client_zip_url` отображаемая версия обновится сама. Поле
-`mc_version` **внутреннее**: CmlLib использует его для выбора версии Minecraft,
-и в интерфейсе оно не показывается.
+В выпадающем списке лаунчера показывается **только название сборки** (`name`) —
+номера версий, теги релиза и `mc_version` рядом с ним больше не выводятся.
+
+Поля `mc_version` и `version_profile` **внутренние**: CmlLib использует их для
+выбора версии Minecraft, и в интерфейсе они не показываются.
+
+### 6.1. Поле `version_profile` (необязательное)
+
+Поле `version_profile` задаёт точное имя папки в `versions/`, которую должен
+загрузить CmlLib. Оно нужно для Forge/NeoForge, где папка профиля отличается от
+ванильной версии:
+
+```json
+{
+  "id": "season-test",
+  "name": "Тестовая сборка (NeoForge 1.21.1)",
+  "mc_version": "1.21.1",
+  "version_profile": "neoforge-21.1.256",
+  "version": "0.0.1",
+  "client_zip_url": "https://github.com/ВАШ_АККАУНТ/escapebook-launcher/releases/download/v0.0.4/season-test.zip"
+}
+```
+
+- `mc_version` — ванильная версия Minecraft, на которой основана сборка
+  (например, `1.21.1`).
+- `version_profile` — имя папки установленного модлоадера в `versions/`
+  (например, `neoforge-21.1.256`). Именно оно передаётся CmlLib, поэтому
+  запускается профиль NeoForge, а не ванильный.
+- Если `version_profile` отсутствует или пуст, используется `mc_version` —
+  так работают старые сборки без модлоадера (обратная совместимость).
+- Поле **не отображается** в интерфейсе и не влияет на название сборки в
+  выпадающем списке.
 
 ## 7. Подготовьте и загрузите баннер
 
@@ -536,4 +563,686 @@ CORS воркера разрешает заголовки `Authorization` и `X-
 - `escapebook-skins` пробрасывает входящий `X-HWID` в `/auth/validate`: загрузка
   из лаунчера проверяется по устройству, веб-загрузка — только по токену.
 
+## 16. Синхронизация новостей: Discord + Telegram + сайт
 
+Новости публикуются в Discord (`#news`) и Telegram (`@escapebook_news`), боты
+передают их в отдельный Cloudflare Worker, а сайт/лаунчер читает единую ленту из
+D1. Картинки хранятся в R2.
+
+```
+Discord #news ──────────► news-discord-bot ──┐
+                                             ├─ POST /api/news/ingest
+Telegram @escapebook_news ► news-telegram-bot ┘        │
+                                                       ▼
+                                            escapebook-news (Worker)
+                                              ├── D1: news, news_comments
+                                              └── R2: news-media
+                                                       │
+сайт / лаунчер ◄── GET /api/news, GET /api/news/:id ───┘
+```
+
+### 16.1. Таблицы D1
+
+Схема: `infra/news-sync/schema.sql`.
+
+| Таблица | Назначение |
+| --- | --- |
+| `news` | Новости: `id` (UUID), `date`, `title` (100 символов), `excerpt` (300), `body`, `image_url`, `author`, `tags` (JSON-массив), `pinned`, `source`, `discord_message_id`, `telegram_message_id`. |
+| `news_comments` | Комментарии: `id` (UUID), `news_id`, `author`, `text`, `date`, `source`, `thread_id`. |
+| `news_threads` | Обсуждение новости: `news_id`, `discord_thread_id`, `discord_post_message_id`, `telegram_post_message_id`, `title`, `created_at`. Все ID, кроме `news_id`, — `UNIQUE`. |
+| `message_map_tg_to_ds` | Соответствие Telegram → Discord. Колонка `discord_thread_id` (заполняется только для комментариев новостей) нужна для вложенных ответов. |
+
+`id` новости — UUID-строка, а не число. Старый `GET /api/news` в
+`escapebook-auth` отдаёт её как есть (алиасы сохраняют только имена
+`published_at` / `is_pinned`).
+
+Применить на новой базе:
+
+```powershell
+npx wrangler d1 execute escapebook-db --remote --file=infra/news-sync/schema.sql
+```
+
+Если в базе уже была **старая** таблица `news` с колонками `published_at` /
+`is_pinned` и целочисленным `id`, один раз выполните миграцию (она переименует
+старую таблицу в `news_legacy` и перенесёт строки, ничего не удаляя):
+
+```powershell
+npx wrangler d1 execute escapebook-db --remote --file=infra/news-sync/migrations/001_legacy_news.sql
+npx wrangler d1 execute escapebook-db --remote --file=infra/news-sync/schema.sql
+```
+
+После проверки `news_legacy` можно удалить вручную. Workflow «D1 Migrations»
+применяет только идемпотентные `schema.sql` (оба файла); миграцию старой таблицы
+он **не** запускает автоматически.
+
+Пример наполнения: `infra/shared/news.sql`.
+
+### 16.2. Бакет R2 `news-media`
+
+```powershell
+npx wrangler r2 bucket create news-media
+```
+
+1. Dashboard → **R2** → `news-media` → **Settings** → **Public access**.
+2. Включите `r2.dev`-домен или привяжите custom domain.
+3. Скопируйте публичный URL **без завершающего слеша** — он понадобится как
+   значение `R2_PUBLIC_URL` (например,
+   `https://pub-xxxxxxxx.r2.dev` или `https://news.example.com`).
+
+Воркер загружает объекты с ключом — UUID (`<uuid>.jpg`, `<uuid>.png`, …) и
+возвращает `image_url = <R2_PUBLIC_URL>/<uuid>.<ext>`.
+
+> `R2_ACCESS_KEY` / `R2_SECRET_KEY` для воркера **не нужны**: используется
+> нативный binding `NEWS_MEDIA`. S3-ключи требуются только внешним клиентам R2
+> (rclone, S3 SDK, CI-загрузка).
+
+### 16.3. Worker `escapebook-news`
+
+Каталог: `infra/news-worker`. Bindings в `wrangler.toml`:
+
+| Binding | Тип | Значение |
+| --- | --- | --- |
+| `DB` | D1 | `escapebook-db` |
+| `NEWS_MEDIA` | R2 | `news-media` |
+
+Переменные и секреты (Dashboard → Workers → `escapebook-news` → Settings →
+Variables and Secrets):
+
+| Имя | Тип | Обязательно | Назначение |
+| --- | --- | --- | --- |
+| `BRIDGE_SECRET` | Secret | да | Проверка заголовка `x-bridge-secret` у `POST`-роутов. Один и тот же у воркера и обоих ботов. |
+| `R2_PUBLIC_URL` | Secret (рекомендуется) | да | Публичный URL бакета `news-media` без `/` на конце. Если пусто, медиа игнорируется. |
+| `R2_ACCESS_KEY` | — | нет | Не используется воркером (нужен только S3-клиентам). |
+| `R2_SECRET_KEY` | — | нет | Не используется воркером (нужен только S3-клиентам). |
+
+`BRIDGE_SECRET` и `R2_PUBLIC_URL` задаются секретами, чтобы деплой их не затёр:
+
+```powershell
+cd infra/news-worker
+npx wrangler secret put BRIDGE_SECRET
+npx wrangler secret put R2_PUBLIC_URL
+```
+
+Деплой:
+
+```powershell
+cd infra/news-worker
+npm ci
+npx tsc --noEmit
+npx wrangler deploy
+```
+
+GitHub Actions: **Deploy escapebook-news** (`.github/workflows/deploy-news-worker.yml`).
+Секреты `CLOUDFLARE_API_TOKEN` и `CLOUDFLARE_ACCOUNT_ID` — те же, что у остальных
+воркеров. Бакет `news-media` должен существовать **до** первого деплоя.
+
+#### Роуты
+
+| Метод | Путь | Авторизация | Назначение |
+| --- | --- | --- | --- |
+| `POST` | `/api/news/ingest` | `x-bridge-secret` | Приём новости из Discord/Telegram. |
+| `POST` | `/api/news/:id/comments` | `x-bridge-secret` | Добавление комментария. |
+| `GET` | `/api/news` | нет | Лента: `{ items: [...] }`, `pinned` сверху, затем `date DESC`. |
+| `GET` | `/api/news/:id` | нет | Новость + `comments` по возрастанию `date`. |
+| `GET` | `/health` | нет | Проверка воркера. |
+
+Тело `POST /api/news/ingest`:
+
+```json
+{
+  "source": "discord",
+  "discord_message_id": "123456789012345678",
+  "telegram_message_id": null,
+  "author": "username",
+  "text": "Текст новости #Глава #Обновление",
+  "media": {
+    "url": "https://cdn.discordapp.com/...",
+    "size": 1048576,
+    "type": "image/png"
+  }
+}
+```
+
+Логика воркера:
+
+- дубликат по `discord_message_id` / `telegram_message_id` → `{ok:true,skipped:true}`;
+- теги ищутся регуляркой `/(#[a-zA-Zа-яА-ЯёЁ0-9_]+)/gi`, приводятся к нижнему
+  регистру и дедуплицируются (`#Глава` → `#глава`);
+- `title` — первые 100 символов текста, `excerpt` — первые 300;
+- `media.size > 5 МБ` (5 242 880 байт) → медиа игнорируется, `image_url = null`;
+- иначе файл скачивается и кладётся в R2, `image_url` — публичный URL;
+- ответ: `{ok:true, news_id}`.
+
+Тело `POST /api/news/:id/comments`:
+
+```json
+{ "source": "discord", "author": "username", "text": "Комментарий", "thread_id": "987654321098765432" }
+```
+
+Для Discord без `thread_id`, если ветки ещё нет, ответ содержит:
+
+```json
+{
+  "ok": true,
+  "comment_id": "...",
+  "discord_thread": {
+    "required": true,
+    "name": "Комментарии: <название новости>",
+    "news_id": "...",
+    "discord_message_id": "..."
+  }
+}
+```
+
+Бот создаёт ветку с именем `"Комментарии: <название новости>"` (Discord
+ограничивает имя 100 символами, поэтому заголовок аккуратно обрезается).
+
+### 16.4. Discord-бот
+
+Каталог: `infra/news-discord-bot`.
+
+1. Discord Developer Portal → ваше приложение → **Bot** → включите
+   **Message Content Intent**.
+2. Пригласите бота на сервер с правами: **View Channels**, **Send Messages**,
+   **Read Message History**, **Create Public Threads**, **Send Messages in
+   Threads**, **Attach Files**.
+3. Скопируйте `.env.example` в `.env` и заполните:
+
+| Переменная | Назначение |
+| --- | --- |
+| `DISCORD_TOKEN` | Токен бота. |
+| `NEWS_CHANNEL_ID` | ID канала `#news`. |
+| `WORKER_URL` | URL `escapebook-news` без `/` на конце. |
+| `BRIDGE_SECRET` | Тот же секрет, что у воркера. |
+| `AUTO_CREATE_THREAD` | `true` — автоматически создавать ветку комментариев под новостью. |
+| `STATE_FILE` | JSON-файл соответствия `message/thread → news_id` (по умолчанию `data/news-map.json`). |
+
+Запуск:
+
+```powershell
+cd infra/news-discord-bot
+npm ci
+npm run build
+npm start
+```
+
+PM2:
+
+```powershell
+cd infra/news-discord-bot
+npm install -g pm2
+pm2 start dist/index.js --name escapebook-news-discord --time
+pm2 save
+pm2 startup
+```
+
+Docker (обязателен volume для `STATE_FILE`, иначе после рестарта бот потеряет
+соответствия и будет искать их через `GET /api/news`):
+
+```powershell
+cd infra/news-discord-bot
+docker build -t escapebook-news-discord .
+docker run -d --name escapebook-news-discord --restart unless-stopped `
+  --env-file .env -v escapebook-news-discord-data:/app/data `
+  escapebook-news-discord
+```
+
+Бот:
+
+- игнорирует сообщения ботов;
+- слушает только `NEWS_CHANNEL_ID` и ветки, у которых `parentId` — этот канал;
+- при посте отправляет текст, автора и первое вложение (если ≤ 5 МБ);
+- после успешного ingest создаёт ветку `"Комментарии: <название новости>"`;
+- сообщения в ветке отправляет в `POST /api/news/:id/comments` с `thread_id`.
+
+### 16.5. Telegram-бот
+
+Каталог: `infra/news-telegram-bot`.
+
+1. @BotFather → `/newbot` → токен.
+2. Добавьте бота **администратором** в канал `@escapebook_news` (бот должен
+   получать `channel_post`).
+3. Если для этого токена ранее ставился webhook, удалите его, иначе polling
+   вернёт `409 Conflict`:
+
+   ```
+   https://api.telegram.org/bot<TOKEN>/deleteWebhook?drop_pending_updates=false
+   ```
+
+4. Скопируйте `.env.example` в `.env`:
+
+| Переменная | Назначение |
+| --- | --- |
+| `TELEGRAM_BOT_TOKEN` | Токен от @BotFather. |
+| `TELEGRAM_NEWS_CHAT_ID` | `@escapebook_news` или числовой ID `-100…`. |
+| `WORKER_URL` | URL `escapebook-news` без `/` на конце. |
+| `BRIDGE_SECRET` | Тот же секрет, что у воркера. |
+
+Запуск:
+
+```powershell
+cd infra/news-telegram-bot
+npm ci
+npm run build
+npm start
+```
+
+PM2:
+
+```powershell
+cd infra/news-telegram-bot
+pm2 start dist/index.js --name escapebook-news-telegram --time
+pm2 save
+```
+
+Docker:
+
+```powershell
+cd infra/news-telegram-bot
+docker build -t escapebook-news-telegram .
+docker run -d --name escapebook-news-telegram --restart unless-stopped `
+  --env-file .env escapebook-news-telegram
+```
+
+Бот слушает `channel_post` и `message` только в указанном канале, игнорирует
+ботов, берёт `text` или `caption`, автора — `from.username` или
+`"Администрация"`. Для фото/документа вызывает `getFile`; если размер > 5 МБ,
+медиа не передаётся. URL файла Telegram содержит токен бота и **не логируется**.
+
+> В этой версии Telegram-бот только публикует новости. Комментарии из
+> discussion-группы в `news_comments` не синхронизируются (фаза 4 этого не
+> требует); комментарии поддерживаются со стороны Discord.
+
+### 16.6. Проверка
+
+```powershell
+# Health
+curl.exe https://escapebook-news.<account>.workers.dev/health
+
+# Лента
+curl.exe https://escapebook-news.<account>.workers.dev/api/news
+
+# Ingest вручную
+curl.exe -X POST https://escapebook-news.<account>.workers.dev/api/news/ingest `
+  -H "content-type: application/json" `
+  -H "x-bridge-secret: <BRIDGE_SECRET>" `
+  -d '{"source":"manual","author":"Администрация","text":"Тест #глава"}'
+```
+
+Типичные ошибки:
+
+| Симптом | Причина |
+| --- | --- |
+| `401 unauthorized` | `BRIDGE_SECRET` у бота и воркера не совпадает (или не задан в воркере). |
+| `{ok:true,skipped:true}` | Сообщение уже импортировано (дубликат по message id). |
+| `image_url` всегда `null` | Не задан `R2_PUBLIC_URL`, медиа > 5 МБ или R2 недоступен. |
+| Ветка не создаётся | У бота нет права **Create Public Threads**. |
+| Telegram `409 Conflict` | У бота установлен webhook; удалите его (см. 16.5). |
+| Комментарий не находится | Потерян `STATE_FILE` и `GET /api/news` не содержит `discord_message_id`; проверьте volume/права на `data/`. |
+
+### 16.7. Обсуждение новостей: тред Discord ↔ пост Telegram
+
+Сквозная синхронизация комментариев живёт в **telegram-bridge-worker**
+(`escapebook-tg-bridge`), а не в `escapebook-news`: именно у него есть оба
+токена (`DS_BOT_TOKEN`, `TG_BOT_TOKEN`), поэтому он может создать тред Discord
+и отредактировать пост в Telegram.
+
+```
+#news (Discord) ──► HF listener ──► POST /bridge/news-publish
+                                         │ news + news_threads
+                                         ├─► тред «💬 Обсуждение: <title>»
+                                         └─► пост в канале публикации
+                                             + кнопка «💬 Обсудить в Discord»
+
+тред Discord ──► HF listener ──► POST /bridge/discord-thread-comment
+                                         └─► цитата `> **ник**: текст` ответом на пост
+                                             в ГРУППЕ ОБСУЖДЕНИЯ (не в канале)
+
+ответ в обсуждении на пост ─────► /telegram/webhook ──► тред Discord
+ответ в обсуждении на комментарий ► /telegram/webhook ──► ответ в том же треде
+```
+
+Два Telegram-чата разделены намеренно:
+
+| Переменная | Роль |
+| --- | --- |
+| `TG_NEWS_CHANNEL_ID` | **канал публикации**: сюда уходят сами новости |
+| `TG_NEWS_DISCUSSION_ID` | **группа обсуждения**: сюда уходят комментарии; в ней же живут ответы, которые воркер превращает в сообщения в треде Discord |
+
+Если `TG_NEWS_DISCUSSION_ID` не задан, комментарии уходят в канал публикации —
+поведение остаётся рабочим, но в канале появляется лишний шум.
+
+#### 16.7.1. Схема БД (применить вручную)
+
+`infra/shared/schema.sql` уже содержит новые объекты для чистой установки.
+**Существующая** база требует одноразовой миграции — выполните в
+Cloudflare Dashboard → **D1** → `escapebook-db` → **Console** (по одному запросу):
+
+```sql
+CREATE TABLE IF NOT EXISTS news_threads (
+  news_id TEXT PRIMARY KEY,
+  discord_thread_id TEXT NOT NULL UNIQUE,
+  discord_post_message_id TEXT NOT NULL UNIQUE,
+  telegram_post_message_id TEXT NOT NULL UNIQUE,
+  title TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_nt_thread ON news_threads(discord_thread_id);
+CREATE INDEX IF NOT EXISTS idx_nt_tg ON news_threads(telegram_post_message_id);
+CREATE INDEX IF NOT EXISTS idx_nt_ds_post ON news_threads(discord_post_message_id);
+
+ALTER TABLE message_map_tg_to_ds ADD COLUMN discord_thread_id TEXT;
+
+CREATE INDEX IF NOT EXISTS idx_map_tg_thread ON message_map_tg_to_ds(discord_thread_id);
+```
+
+Или одной командой:
+
+```powershell
+npx wrangler d1 execute escapebook-db --remote --file=infra/news-sync/migrations/002_news_threads.sql
+```
+
+> `duplicate column name: discord_thread_id` = миграция уже применена.
+
+Пока миграция не выполнена, основной чат продолжает работать: все запросы к
+`news_threads` обёрнуты в try/catch, новостные роуты просто вернут ошибку.
+
+#### 16.7.2. Переменные и секреты
+
+`[vars]` в `infra/telegram-bridge-worker/wrangler.toml` (и Dashboard — деплой
+перезаписывает Variables):
+
+| Переменная | Значение |
+| --- | --- |
+| `DS_GUILD_ID` | `1233021889757057085` — для ссылки `discord.com/channels/<guild>/<thread>` |
+| `DS_NEWS_CHANNEL_ID` | `1233818221421924354` — канал `#news` |
+| `TG_NEWS_CHANNEL_ID` | `-1003164874846` — канал публикации новостей |
+| `TG_NEWS_DISCUSSION_ID` | `-1006011267247` — группа обсуждения (комментарии и ответы) |
+
+Secrets (только Dashboard):
+
+| Секрет | Требование |
+| --- | --- |
+| `DS_BOT_TOKEN` | права **Create Public Threads**, **Send Messages in Threads**, **Manage Messages** в `#news` |
+| `TG_BOT_TOKEN` | админ канала публикации (посты + редактирование) и участник группы обсуждения |
+| `BRIDGE_SECRET` | только если задан; тогда его же должен отправлять Space |
+
+> **Privacy mode.** Чтобы воркер видел обычные ответы в группе обсуждения
+> (а не только команды и реплаи боту), отключите privacy mode у бота
+> (BotFather → `/setprivacy` → **Disable**) **или** выдайте боту права
+> администратора в группе. Иначе направление «ответ в Telegram → Discord»
+> будет молчать.
+
+HuggingFace Space (`Selakoz/escapebook-discord-listener`) → Secrets:
+
+| Переменная | Значение |
+| --- | --- |
+| `DS_NEWS_CHANNEL_ID` | `1233818221421924354` (если не задана — используется этот же дефолт) |
+
+#### 16.7.3. Роуты
+
+**`POST /bridge/news-publish`** (заголовок `x-bridge-secret`, если секрет задан) —
+основной роут публикации:
+
+```json
+{
+  "source": "discord",
+  "discord_message_id": "123456789012345678",
+  "author": "nick",
+  "title": "Патч 0.1.0",
+  "text": "Патч 0.1.0 #обновление",
+  "image_url": null,
+  "tags": ["#обновление"]
+}
+```
+
+Ответ: `{ok:true, news_id, discord_thread_id, telegram_post_message_id}`.
+Повторная публикация того же `discord_message_id` возвращает те же id с
+`skipped:true` и не создаёт второй тред. Если тред создать не удалось:
+`500 {ok:false, reason:"thread_failed", news_id}` (новость в D1 остаётся —
+повторный вызов доведёт публикацию до конца).
+
+Поведение:
+1. Дедупликация по `discord_message_id` / `telegram_message_id` в таблице `news`.
+2. Вставка новости (как у `escapebook-news`, та же схема).
+3. Недостающая сторона создаётся зеркалом: для `discord` — пост в
+   `TG_NEWS_CHANNEL_ID`, для `telegram` — пост в Discord.
+4. Тред `💬 Обсуждение: <первые 50 символов title>` от поста в Discord
+   (`auto_archive_duration` 10080, при отказе — 1440).
+5. К посту в Telegram добавляется кнопка `💬 Обсудить в Discord`
+   через `editMessageReplyMarkup` (текст поста не меняется).
+
+**`POST /bridge/news-ingest`** — тот же движок с «мягким» ответом
+(`{ok:true, news_id, skipped}`), сохранён для обратной совместимости со старым
+listener-ом и внешними вызовами.
+
+**`POST /bridge/discord-thread-comment`**:
+
+```json
+{
+  "thread_id": "123456789012345678",
+  "comment_id": "123456789012345679",
+  "author": "nick#0001",
+  "author_nick": "Nick",
+  "text": "Спасибо за патч!",
+  "attachments": []
+}
+```
+
+Ответ: `{ok:true, telegram_message_id}` либо `404 {reason:"unknown_thread"}`
+(тред не относится к новостям — сообщение игнорируется).
+
+Сообщение уходит в **группу обсуждения** `TG_NEWS_DISCUSSION_ID` ответом на пост
+новости в формате `> **{author_nick}**: {text}` и записывается в обе таблицы
+соответствий: `message_map_ds_to_tg` (комментарий → TG) и
+`message_map_tg_to_ds` (TG → комментарий, с `discord_thread_id` для вложенных
+ответов).
+
+> Если пост не привязан к группе (или удалён), Telegram отклоняет
+> `reply_to_message_id`; воркер повторяет отправку без reply, чтобы комментарий
+> не потерялся.
+
+#### 16.7.4. Маршрутизация ответов Telegram
+
+`/telegram/webhook` перед старой логикой проверяет:
+
+1. ответ на `news_threads.telegram_post_message_id` → сообщение в тред новости;
+2. иначе ответ на `message_map_tg_to_ds.telegram_message_id` с непустым
+   `discord_thread_id` → ответ на зеркало комментария в том же треде;
+3. иначе — прежняя логика основного чата (без изменений).
+
+Ответы обрабатываются в группе обсуждения. Обычная переписка в ней (без reply)
+не публикуется как новость и не уходит в игровой чат: группа исключена из
+основного маршрута, иначе каждый разговор попадал бы в Discord-канал игры.
+
+Пост в канале публикации приходит как `channel_post` и создаёт новость (в
+основной чат он не пересылается). Ответ в новостном чате/обсуждении на
+неизвестное сообщение игнорируется.
+
+> **Вложенные ответы** требуют колонку
+> `message_map_tg_to_ds.discord_thread_id` (см. 16.7.1). Без неё работает
+> только первый уровень: ответы на пост новости. Ничего не уходит «в последний
+> тред наугад» — при отсутствии контекста сообщение пропускается.
+
+#### 16.7.5. Проверка
+
+```powershell
+# 1. Публикация новости (id реального сообщения из #news)
+curl.exe -X POST https://escapebook-tg-bridge.<account>.workers.dev/bridge/news-publish `
+  -H "content-type: application/json" -H "x-bridge-secret: <BRIDGE_SECRET>" `
+  -d '{"source":"discord","discord_message_id":"123456789012345678","author":"nick","title":"Тест новости","text":"Тест новости","tags":[]}'
+
+# 2. Комментарий в треде (thread_id — из ответа выше)
+curl.exe -X POST https://escapebook-tg-bridge.<account>.workers.dev/bridge/discord-thread-comment `
+  -H "content-type: application/json" -H "x-bridge-secret: <BRIDGE_SECRET>" `
+  -d '{"thread_id":"<discord_thread_id>","comment_id":"999","author":"nick","author_nick":"Nick","text":"Проверка","attachments":[]}'
+```
+
+Ожидаемо: пост в канале публикации, тред `💬 Обсуждение: …` в Discord, кнопка
+`💬 Обсудить в Discord` под постом, комментарий — цитатой ответом на пост в
+группе обсуждения.
+
+Типичные ошибки:
+
+| Симптом | Причина |
+| --- | --- |
+| `403 Missing Permissions` при создании треда | У бота нет **Create Public Threads** / **Send Messages in Threads** |
+| `400 auto_archive_duration` | Сервер не поддерживает 10080 — воркер сам повторит с 1440 |
+| Кнопки нет | `DS_GUILD_ID` пуст или бот не админ канала публикации |
+| `unknown_thread` | Тред создан не воркером (например, старым `news-discord-bot`) — удалите старую ветку или запустите publish повторно |
+| `thread_failed` | Бот не видит канал `#news` или не может создавать треды |
+| Комментарии в канале, а не в группе | Не задан `TG_NEWS_DISCUSSION_ID` — используется канал публикации |
+| Комментарий без reply на пост | Пост не привязан к группе обсуждения (linking в настройках канала) — сообщение всё равно доставлено |
+| Две ветки на одну новость | Одновременно работают `news-discord-bot` и новый путь: отключите `AUTO_CREATE_THREAD` у Node-бота |
+| Новость не появилась | Не задан `TG_NEWS_CHANNEL_ID` / `DS_NEWS_CHANNEL_ID` или `news_threads` не создана (см. 16.7.1) |
+
+> **Медиа новостей.** `escapebook-news` копирует картинки в R2; новый путь
+> сохраняет `image_url` как есть (URL Discord/Telegram со временем истекает).
+> Для постоянных картинок публикуйте новость через `escapebook-news` или
+> добавьте R2-биндинг в bridge-worker.
+
+> **Кто публикует.** Новый путь дублирует возможности `news-discord-bot` и
+> `news-telegram-bot`. Держите включённым что-то одно: либо Node-боты
+> (лента сайта + R2), либо listener + bridge-worker (обсуждения).
+
+
+
+
+
+
+## 17. Диагностика моста Discord → Telegram (DS→TG)
+
+Симптом: сообщения из Discord не появляются в Telegram, при этом Telegram → Discord
+работает. Направления независимы:
+
+| Направление | Кто выполняет | Что нужно |
+| --- | --- | --- |
+| TG → DS | Cloudflare Worker → Discord REST API (`DS_BOT_TOKEN`) | Worker + секреты Cloudflare |
+| DS → TG | HF Space (`discord.py`) → Worker → Telegram Bot API | Worker + **живой** Space + Message Content Intent |
+
+Исправный TG→DS ничего не говорит о DS→TG: ломается левая часть цепочки
+(Space), а не воркер.
+
+**Фактический адрес Space: `Selakoz/escapebook-discord-listener`** (не
+`fireman777sasha/...` — такого пользователя на HF нет).
+
+### 17.1. Проверка воркера (30 секунд, без секретов)
+
+```powershell
+curl.exe -i -X POST https://escapebook-tg-bridge.<account>.workers.dev/bridge/ds-to-tg `
+  -H "Content-Type: application/json" `
+  -d '{"ds_id":"1","ds_username":"probe","ds_nick":"Probe","text":"probe","message_id":"111111111111111111","attachments":[],"reference_message_id":null}'
+```
+
+| Ответ | Значение |
+| --- | --- |
+| `{"ok":true}` | Воркер исправен: `TG_CHAT_ID` задан, `TG_BOT_TOKEN` валиден, сообщение **реально ушло** в Telegram. Проблема в Space. |
+| `{"ok":false,"reason":"tg_chat_id_not_configured"}` | `TG_CHAT_ID` пуст — см. раздел 14. |
+| `{"ok":false,"reason":"telegram_send_failed"}` | Токен бота/права в чате; в Real-time Logs будет `telegram sendMessage failed: <status> <description>`. |
+| `401 {"ok":false,"reason":"unauthorized"}` | В воркере задан `BRIDGE_SECRET`, а заголовок не совпал. |
+| `{"ok":true,"skipped":true,"duplicate":true}` | Тот же `message_id` уже обрабатывался (дедупликация 5 минут). Повторите с другим `message_id`. |
+
+> Тестовый POST отправляет настоящее сообщение в Telegram-группу — это
+> единственный способ проверить всю цепочку воркера за один запрос.
+
+### 17.2. Space: SDK, ZeroGPU и порт 7860
+
+Space собран как **Gradio** (`sdk: gradio`, `app_file: app.py`) на бесплатном
+**ZeroGPU** (`zero-a10g`). Из этого следуют два жёстких ограничения:
+
+1. **Приложение обязано слушать порт 7860.** Без слушающего порта HF через
+   30 минут убивает контейнер: `Runtime error — Launch timed out, workload was
+   not healthy after 30 min`. Мост успевает подключиться к Discord и работает
+   недолго, потом просто исчезает — ровно наблюдаемый симптом.
+2. **ZeroGPU требует хотя бы один `@spaces.GPU`-обработчик, зарегистрированный
+   в Gradio.** Сканер обходит зарегистрированные обработчики (`.click` /
+   `.submit`), а не модуль: декоратор на функции, не привязанной к UI, ошибку
+   `No @spaces.GPU function detected during startup` **не снимает**. Приложение
+   без Gradio тоже не проходит.
+
+Поэтому `app.py` поднимает минимальный `gr.Blocks` на `0.0.0.0:7860` с кнопкой
+«GPU check» (пустая `@spaces.GPU(duration=1)`-функция, никогда не вызывается
+сама) и текстовым статусом моста. Discord-клиент работает в фоновом потоке,
+потому что Gradio 6 при старте поднимает Node/SSR-сервер и требует **главный**
+поток (`signal only works in main thread`). Если Gradio недоступен (локальный
+запуск, обычный Docker), вместо UI поднимается JSON health-endpoint на том же
+порту, так что порт занят всегда.
+
+Бесплатный аккаунт **не может** переключить такой Space на `cpu-basic`
+(Dashboard отвечает: «Without a PRO subscription, you can't downgrade this Space
+to cpu-basic»), поэтому ZeroGPU — единственный бесплатный вариант и обходить
+требование `@spaces.GPU` нельзя.
+
+### 17.3. Что должно быть в логах Space
+
+`Dockerfile` не используется; `requirements.txt` содержит только `discord.py`,
+`requests`, `python-dotenv`, а Gradio приходит из SDK. `log()` печатает с
+`flush=True` (в Docker stdout буферизуется, иначе логи выглядят пустыми).
+
+```
+🔎 Worker reachable: GET /bridge/ds-to-tg -> HTTP 405
+🚀 Starting Discord client...
+🖥️ Gradio UI starting on :7860
+* Running on local URL:  http://0.0.0.0:7860
+✅ Discord bot is ready: <bot> (id ...)
+📡 Monitoring channel ID: <id>
+🧩 message_content intent requested: True
+🔗 Worker: https://.../bridge/ds-to-tg
+```
+
+На каждое сообщение в канале:
+
+```
+📥 #news <ник>: text=24 chars, attachments=0, reply=False
+📤 Sending to worker: ...
+✅ Bridge OK for message <id>: {"ok":true}
+```
+
+### 17.4. Молчание listener: причины и их подпись в логах
+
+| В логах | Причина | Исправление |
+| --- | --- | --- |
+| `⚠️ Dropped message ... empty text and no attachments` | **Message Content Intent выключен**: Discord отдаёт пустой `message.content` | Discord Developer Portal → Bot → Privileged Gateway Intents → **Message Content Intent = ON**, затем перезапустить Space |
+| `⏭️ Ignoring channel <id> (DISCORD_CHANNEL_ID = ...)` | Бот приглашён, но пишет в другой канал (ветка/форум имеют собственный id) | Исправить `DISCORD_CHANNEL_ID` в настройках Space |
+| `No @spaces.GPU function detected during startup` | Сломан Gradio-обработчик или удалён `@spaces.GPU` | Вернуть UI из `app.py` (см. 17.2) |
+| `Launch timed out, workload was not healthy` | Никто не слушает 7860 | Проверить, что Gradio/health-endpoint стартовал |
+| `❌ Gradio launch failed: ...` | Несовместимость версии Gradio (например, убранный аргумент `launch()`) | Смотреть текст ошибки; health-endpoint остаётся на 7860 |
+| `❌ DS_BOT_TOKEN is not set` / процесс завершился | Не задан секрет Space | Settings → Variables and secrets |
+
+### 17.5. Переменные Space
+
+| Переменная | Значение |
+| --- | --- |
+| `DS_BOT_TOKEN` | токен бота (**Secret**) |
+| `DISCORD_CHANNEL_ID` | id канала `#news`, только цифры |
+| `AUTH_WORKER_URL` | `https://escapebook-tg-bridge.<account>.workers.dev`, **без** завершающего `/` |
+| `BRIDGE_SECRET` | только если этот секрет задан у воркера (сейчас у воркера его нет) |
+
+`AUTH_WORKER_URL` называется так исторически — это URL telegram-bridge-worker,
+не auth-worker. Имя переменной менять не нужно: переименование потребует правок
+в обоих местах.
+
+### 17.6. Обновление Space
+
+Space не деплоится из GitHub Actions: файлы загружаются вручную.
+
+```powershell
+hf upload <user>/escapebook-discord-listener infra/discord-listener . --repo-type space
+```
+
+После коммита Space пересобирается сам (~40 c). Проверка:
+
+- вкладка **Logs** — строки из 17.3;
+- статус `RUNNING` в шапке Space;
+- на странице Space виден статус моста (`discord_ready: true`).
+
+
+### 🔄 Keepalive-воркер для Hugging Face Space (`escapebook-hf-keepalive`)
+- **Назначение**: Бесплатные Hugging Face Spaces засыпают после периода неактивности. Этот воркер отправляет GET-запрос каждые 5 минут (`*/5 * * * *`), чтобы поддерживать Space в активном состоянии и обеспечить бесперебойную пересылку Discord → Telegram.
+- **Путь**: `infra/hf-keepalive-worker/`
+- **Переменные**: `HF_SPACE_URL` хранится строго в `wrangler.toml` в секции `[vars]`. Задание его только в Dashboard приведёт к затиранию при деплое через GitHub Actions.
+- **Секреты**: Не требуются.
+- **Проверка**: 
+  1. Открой `https://escapebook-hf-keepalive.fireman777sasha.workers.dev/ping` → ожидаемый ответ: `{"ok": true, "status": 200, ...}`.
+  2. Cloudflare Dashboard → Workers → `escapebook-hf-keepalive` → Logs → Real-time logs → должно появляться `[Keepalive] ... ok=true` каждые 5 минут.

@@ -1,0 +1,9 @@
+name = "escapebook-hf-keepalive"
+main = "src/index.ts"
+compatibility_date = "2024-11-01"
+
+[vars]
+HF_SPACE_URL = "https://fireman777sasha-escapebook-discord-listener.hf.space/"
+
+[triggers]
+crons = ["*/5 * * * *"]
