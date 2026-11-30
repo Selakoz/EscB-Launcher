@@ -43,16 +43,33 @@ interface TelegramMessage {
   text?: string;
   caption?: string;
   chat?: { id?: number; type?: string };
-  reply_to_message?: { message_id?: number };
+  reply_to_message?: ForwardedMessageRef;
   /** Пост канала, автоматически пересланный в привязанную группу обсуждения. */
   is_automatic_forward?: boolean;
   forward_origin?: { message_id?: number; chat?: { id?: number } };
+  /** Устаревшее поле: Bot API 7+ отдаёт forward_origin. */
+  forward_from_message_id?: number;
   photo?: TelegramFileMeta[];
   document?: TelegramFileMeta;
   video?: TelegramFileMeta;
   audio?: TelegramFileMeta;
   voice?: TelegramFileMeta;
   animation?: TelegramFileMeta;
+}
+
+/**
+ * Ссылка на исходное сообщение у пересланной/авто-пересланной копии.
+ *
+ * В привязанной группе обсуждения копия поста канала имеет СВОЙ message_id,
+ * а id оригинала лежит в forward_origin.message_id (Bot API 7+) либо в
+ * устаревшем forward_from_message_id. Без этой проверки ответ на копию
+ * не находится в news_threads.
+ */
+interface ForwardedMessageRef {
+  message_id?: number;
+  is_automatic_forward?: boolean;
+  forward_origin?: { message_id?: number; chat?: { id?: number } };
+  forward_from_message_id?: number;
 }
 
 interface TelegramUpdate {
@@ -81,6 +98,11 @@ const NEWS_THREAD_PREFIX = "💬 Обсуждение: ";
 const NEWS_WELCOME_TEXT =
   "Комментарии под постом синхронизированы между Discord и Telegram.\n\n" +
   "Будьте уважительными и не нарушайте правила общения.";
+
+// Пауза перед приветствием: Telegram создаёт автопересылку поста в группу
+// обсуждения асинхронно, поэтому без неё приветствие оказывается выше поста.
+const WELCOME_DELAY_MS = 2000;
+
 const NEWS_THREAD_TITLE_MAX = 50;
 const NEWS_TITLE_MAX = 100;
 const NEWS_EXCERPT_MAX = 300;
@@ -104,6 +126,24 @@ const TG_CHAT_ID_PLACEHOLDER = "YOUR_FALLBACK_CHAT_ID";
 function getChatId(value: string | undefined): string {
   const chatId = typeof value === "string" ? value.trim() : "";
   return chatId.length === 0 || chatId === TG_CHAT_ID_PLACEHOLDER ? "" : chatId;
+}
+
+/**
+ * id исходного сообщения у пересланной/авто-пересланной копии.
+ * Bot API 7+ кладёт его в forward_origin.message_id, а forward_from_message_id
+ * остаётся устаревшим дублем (Telegram всё ещё присылает его в некоторых
+ * апдейтах) — проверяем оба, чтобы ответ на копию не терялся.
+ */
+function forwardedOriginId(
+  message: ForwardedMessageRef | null | undefined
+): number | null {
+  const origin = message?.forward_origin?.message_id;
+  if (typeof origin === "number") return origin;
+
+  const legacy = message?.forward_from_message_id;
+  if (typeof legacy === "number") return legacy;
+
+  return null;
 }
 
 const CORS_HEADERS: Record<string, string> = {
@@ -561,31 +601,50 @@ async function handleWebhook(request: Request, env: Env): Promise<Response> {
   // канале, поэтому запоминаем соответствие: ответ на копию должен попадать
   // в тот же тред Discord.
   if (inDiscussion && message.is_automatic_forward) {
-    const originId = message.forward_origin?.message_id;
+    const originId = forwardedOriginId(message);
     if (typeof originId === "number" && typeof message.message_id === "number") {
       const mapping = await safeFirst<{ discord_thread_id: string }>(
         env,
         "SELECT discord_thread_id FROM news_threads WHERE telegram_post_message_id = ?",
         String(originId)
       );
-      if (mapping) {
+
+      const stored = await safeRun(
+        env,
+        "INSERT OR REPLACE INTO message_map_tg_to_ds " +
+          "(telegram_message_id, discord_message_id, created_at, discord_thread_id) " +
+          "VALUES (?, ?, ?, ?)",
+        String(message.message_id),
+        String(originId),
+        nowSeconds(),
+        mapping?.discord_thread_id ?? null
+      );
+
+      if (!stored) {
+        // Колонки discord_thread_id ещё нет (ALTER не применён) — сохраняем
+        // хотя бы пару id: ответ на пост всё равно должен находиться.
         await safeRun(
           env,
           "INSERT OR REPLACE INTO message_map_tg_to_ds " +
-            "(telegram_message_id, discord_message_id, created_at, discord_thread_id) " +
-            "VALUES (?, ?, ?, ?)",
+            "(telegram_message_id, discord_message_id, created_at) VALUES (?, ?, ?)",
           String(message.message_id),
           String(originId),
-          nowSeconds(),
-          mapping.discord_thread_id
-        );
-        console.log(
-          "news: linked auto-forward",
-          message.message_id,
-          "->",
-          originId
+          nowSeconds()
         );
       }
+
+      // Строки news_threads может ещё не быть: автопересылка приходит раньше,
+      // чем воркер успевает записать публикацию. Это нормально — приветствие
+      // и ответы всё равно найдут копию по discord_message_id.
+      console.log(
+        "[TG->DS]",
+        JSON.stringify({
+          route: "auto_forward",
+          copy: message.message_id,
+          origin: originId,
+          thread: mapping?.discord_thread_id ?? null,
+        })
+      );
     }
     return json({ ok: true, ignored: "automatic_forward" });
   }
@@ -1038,6 +1097,31 @@ function truncateChars(value: string, maxChars: number): string {
   return chars.length <= maxChars ? value : chars.slice(0, maxChars).join("");
 }
 
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Копия поста канала в привязанной группе обсуждения.
+ *
+ * Автопересылку запоминает обработчик `is_automatic_forward`: он пишет
+ * telegram_message_id копии и discord_message_id = id поста канала. Поэтому
+ * ищем по id поста. Discord-id (19 цифр) не может совпасть с telegram-id,
+ * так что ложных совпадений с основной картой сообщений не будет.
+ */
+async function findDiscussionPostCopy(
+  env: Env,
+  postMessageId: string
+): Promise<string | null> {
+  const row = await safeFirst<{ telegram_message_id: string }>(
+    env,
+    "SELECT telegram_message_id FROM message_map_tg_to_ds " +
+      "WHERE discord_message_id = ? ORDER BY created_at DESC LIMIT 1",
+    postMessageId
+  );
+  return row?.telegram_message_id ? String(row.telegram_message_id) : null;
+}
+
 function nowSeconds(): number {
   return Math.floor(Date.now() / 1000);
 }
@@ -1084,9 +1168,13 @@ function newsDiscussionChatId(env: Env): string {
  * канала, иначе Telegram не показывает нативную кнопку «Комментировать»
  * (она появляется только у постов, привязанных к группе обсуждения).
  *
- * В привязанной группе у копии поста свой message_id, поэтому reply на id
- * поста канала может быть отвергнут с "message to be replied not found".
- * Тогда приветствие отправляется без reply — лучше без цитаты, чем никак.
+ * Два подводных камня привязанной группы:
+ * 1) автопересылка поста в группу создаётся не мгновенно, поэтому без паузы
+ *    приветствие оказывается ВЫШЕ поста;
+ * 2) у копии поста свой message_id, поэтому reply на id поста канала почти
+ *    всегда отвергается с "message to be replied not found". Поэтому сначала
+ *    ищем копию (её запоминает обработчик is_automatic_forward) и отвечаем
+ *    уже на неё, а если копию не успели увидеть — шлём без цитаты.
  */
 async function sendNewsWelcome(
   env: Env,
@@ -1096,10 +1184,19 @@ async function sendNewsWelcome(
   const token = env.TG_BOT_TOKEN;
   if (typeof token !== "string" || token.length === 0) return null;
 
-  const replyId = Number(telegramPostMessageId);
-  const attempts: Array<number | undefined> = Number.isSafeInteger(replyId)
-    ? [replyId, undefined]
+  await delay(WELCOME_DELAY_MS);
+
+  const copyId = await findDiscussionPostCopy(env, telegramPostMessageId);
+  const replyNumber = copyId === null ? NaN : Number(copyId);
+  const attempts: Array<number | undefined> = Number.isSafeInteger(replyNumber)
+    ? [replyNumber, undefined]
     : [undefined];
+
+  if (copyId === null) {
+    console.log(
+      "[News Publish] welcome: auto-forward copy not seen yet, sending without reply"
+    );
+  }
 
   for (const replyTo of attempts) {
     try {
@@ -1118,12 +1215,23 @@ async function sendNewsWelcome(
         const data = (await response.json()) as {
           result?: { message_id?: number };
         };
-        return data.result?.message_id ? String(data.result.message_id) : null;
+        const welcomeId = data.result?.message_id
+          ? String(data.result.message_id)
+          : null;
+        console.log(
+          "[News Publish]",
+          JSON.stringify({
+            welcome_chat: chatId,
+            reply_to: replyTo ?? "none",
+            telegram_message_id: welcomeId,
+          })
+        );
+        return welcomeId;
       }
 
       const description = await readTelegramDescription(response);
       console.error(
-        "news: welcome send failed:",
+        "[News Publish] welcome failed:",
         response.status,
         description,
         replyTo === undefined ? "(no reply)" : "(reply)"
@@ -1132,7 +1240,7 @@ async function sendNewsWelcome(
       // Повторяем без reply только если причина — сама цитата.
       if (!/repl/i.test(description)) return null;
     } catch (err) {
-      console.error("news: welcome send error:", String(err));
+      console.error("[News Publish] welcome error:", String(err));
       return null;
     }
   }
@@ -1353,11 +1461,20 @@ async function ensureNewsThread(
   );
   if (!row) return null;
 
+  console.log(
+    "[News Publish]",
+    JSON.stringify({
+      news_id: row.news_id,
+      discord_thread_id: row.discord_thread_id,
+      telegram_post_message_id: row.telegram_post_message_id,
+    })
+  );
+
   const welcomeChatId = (env.TG_NEWS_DISCUSSION_ID ?? "").trim();
   if (welcomeChatId.length > 0) {
-    // Строго после того, как пост в канале уже существует: приветствие —
-    // reply на него. Если Telegram не примет цитату, sendNewsWelcome
-    // отправит сообщение без reply, но с тем же текстом.
+    // Приветствие идёт ПОСЛЕ записи в news_threads и с паузой: к этому моменту
+    // автопересылка поста уже в группе, а строка нужна обработчику
+    // is_automatic_forward, чтобы связать копию с тредом.
     const welcomeId = await sendNewsWelcome(
       env,
       welcomeChatId,
@@ -1365,7 +1482,7 @@ async function ensureNewsThread(
     );
     if (!welcomeId) {
       console.error(
-        "news: welcome message was not delivered for post",
+        "[News Publish] welcome message was not delivered for post",
         row.telegram_post_message_id
       );
     }
@@ -1529,15 +1646,30 @@ async function routeNewsReply(
   discordText: string,
   replyToId: number
 ): Promise<string | null> {
-  const direct = await safeFirst<{
-    discord_thread_id: string;
-    discord_post_message_id: string;
-  }>(
-    env,
-    "SELECT discord_thread_id, discord_post_message_id FROM news_threads " +
-      "WHERE telegram_post_message_id = ?",
-    String(replyToId)
-  );
+  const lookupThread = (postId: string) =>
+    safeFirst<{ discord_thread_id: string; discord_post_message_id: string }>(
+      env,
+      "SELECT discord_thread_id, discord_post_message_id FROM news_threads " +
+        "WHERE telegram_post_message_id = ?",
+      postId
+    );
+
+  let direct = await lookupThread(String(replyToId));
+
+  // Ответ на копию поста в привязанной группе: у копии свой message_id,
+  // поэтому ищем по id оригинала из forward_origin.
+  const forwardedId = forwardedOriginId(message.reply_to_message);
+  if (!direct && forwardedId !== null && forwardedId !== replyToId) {
+    direct = await lookupThread(String(forwardedId));
+    console.log(
+      "[TG->DS]",
+      JSON.stringify({
+        reply_to: replyToId,
+        forward_origin: forwardedId,
+        matched: direct?.discord_thread_id ?? false,
+      })
+    );
+  }
 
   const fileId = extractTelegramFileId(message);
 
@@ -1941,11 +2073,20 @@ async function handleDiscordThreadComment(
     (typeof raw.author === "string" && raw.author.trim()) ||
     "Игрок";
 
+  // MC-ник приходит только если его передаёт listener (payload.mc_nickname).
+  // Пока поле не заполняется — формат остаётся прежним.
+  const mcNick =
+    typeof raw.mc_nickname === "string" && raw.mc_nickname.trim().length > 0
+      ? raw.mc_nickname.trim()
+      : null;
+
   // Формат из ТЗ: цитата с ником. В MarkdownV2 `>` — служебный символ,
   // поэтому он добавляется как разметка, а не экранируется.
-  const caption =
-    `> **${escapeTelegramMarkdown(nick.trim())}**: ` +
-    escapeTelegramMarkdown(text.trim());
+  const authorLabel = mcNick
+    ? `**${escapeTelegramMarkdown(nick.trim())}** (${escapeTelegramMarkdown(mcNick)})`
+    : `**${escapeTelegramMarkdown(nick.trim())}**`;
+
+  const caption = `> ${authorLabel}: ${escapeTelegramMarkdown(text.trim())}`;
 
   const sentId = await sendNewsComment(
     env,
