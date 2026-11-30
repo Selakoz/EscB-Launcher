@@ -1220,6 +1220,36 @@ function newsDiscussionChatId(env: Env): string {
 }
 
 /**
+ * Приветствие в треде Discord. Текст ровно тот же, что и в Telegram:
+ * обсуждение одно, правила должны быть озвучены в обеих платформах.
+ *
+ * Listener игнорирует сообщения ботов, поэтому эха Telegram -> Discord нет.
+ */
+async function sendDiscordWelcome(
+  env: Env,
+  threadId: string
+): Promise<string | null> {
+  const sentId = await sendDiscordMessageTo(env, threadId, NEWS_WELCOME_TEXT);
+
+  if (sentId) {
+    console.log(
+      "[News Publish]",
+      JSON.stringify({
+        discord_welcome_thread: threadId,
+        discord_message_id: sentId,
+      })
+    );
+  } else {
+    console.error(
+      "[News Publish] discord welcome failed for thread",
+      threadId
+    );
+  }
+
+  return sentId;
+}
+
+/**
  * Приветствие в группе обсуждения.
  *
  * В канал кнопки не добавляются: пост должен остаться обычным сообщением
@@ -1527,6 +1557,11 @@ async function ensureNewsThread(
       telegram_post_message_id: row.telegram_post_message_id,
     })
   );
+
+  // Приветствие в Discord-тред — сразу после его создания и до приветствия
+  // в Telegram. Стоит после записи в news_threads, чтобы ретрай публикации
+  // (он выходит по `existing`) не задублировал сообщение.
+  await sendDiscordWelcome(env, row.discord_thread_id);
 
   const welcomeChatId = (env.TG_NEWS_DISCUSSION_ID ?? "").trim();
   if (welcomeChatId.length > 0) {
