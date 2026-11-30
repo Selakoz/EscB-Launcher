@@ -40,6 +40,8 @@ interface TelegramFileMeta {
 interface TelegramMessage {
   message_id?: number;
   from?: TelegramUser;
+  /** Канал/группа, от имени которой отправлено сообщение (автопересылки). */
+  sender_chat?: { id?: number; title?: string };
   text?: string;
   caption?: string;
   chat?: { id?: number; type?: string };
@@ -573,9 +575,23 @@ async function handleWebhook(request: Request, env: Env): Promise<Response> {
     return json({ ok: true, skipped: true });
   }
 
+  // Автопересылка поста канала приходит от GroupAnonymousBot (is_bot = true),
+  // поэтому обычная защита от ботов её бы выбросила — и карта копий никогда
+  // не заполнялась. Это не наш бот и не эхо, исключение безопасно.
+  const isAutoForward = message.is_automatic_forward === true;
+
   // Part A: никогда не реагируем на сообщения ботов (защита от цикла
   // Telegram -> Discord -> Telegram).
-  if (message.from?.is_bot) {
+  if (message.from?.is_bot && !isAutoForward) {
+    if (String(message.chat?.id ?? "") === explicitDiscussionId) {
+      console.log(
+        "[TG Webhook] ignored bot message in discussion",
+        JSON.stringify({
+          from_id: message.from?.id ?? null,
+          auto_forward: isAutoForward,
+        })
+      );
+    }
     return json({ ok: true, ignored: "bot_message" });
   }
 
@@ -614,6 +630,20 @@ async function handleWebhook(request: Request, env: Env): Promise<Response> {
       newsChatId.length === 0 ||
       String(originChatId) === newsChatId;
 
+    console.log(
+      "[TG Webhook] auto_forward candidate",
+      JSON.stringify({
+        chat: chatId,
+        copy_message_id: message.message_id ?? null,
+        from_bot: message.from?.is_bot === true,
+        from_id: message.from?.id ?? null,
+        sender_chat: message.sender_chat?.id ?? null,
+        origin_chat: originChatId ?? null,
+        origin_message_id: originId,
+        from_news_channel: fromNewsChannel,
+      })
+    );
+
     if (
       typeof originId === "number" &&
       typeof message.message_id === "number" &&
@@ -621,7 +651,7 @@ async function handleWebhook(request: Request, env: Env): Promise<Response> {
     ) {
       // Основная карта: пост канала -> копия в группе. По ней приветствие и
       // комментарии отвечают на копию, а не на пост канала (id другого чата).
-      await safeRun(
+      const saved = await safeRun(
         env,
         "INSERT OR IGNORE INTO news_auto_forwards " +
           "(channel_message_id, discussion_message_id, created_at) VALUES (?, ?, ?)",
@@ -661,12 +691,26 @@ async function handleWebhook(request: Request, env: Env): Promise<Response> {
       }
 
       console.log(
-        "[TG Webhook] auto_forward",
+        "[TG Webhook] auto_forward saved",
         JSON.stringify({
           from_chat: originChatId ?? "unknown",
           from_msg: originId,
           to_msg: message.message_id,
+          news_auto_forwards: saved,
+          message_map: stored,
           thread: mapping?.discord_thread_id ?? null,
+        })
+      );
+    } else {
+      console.log(
+        "[TG Webhook] auto_forward NOT saved",
+        JSON.stringify({
+          reason:
+            typeof originId !== "number"
+              ? "no_origin_message_id"
+              : fromNewsChannel
+                ? "no_copy_message_id"
+                : "origin_chat_mismatch",
         })
       );
     }
@@ -1162,22 +1206,36 @@ async function findDiscussionPostCopy(
  * Ждёт появления автопересылки поста в группе: сначала 2 секунды (как в ТЗ),
  * затем опрашивает таблицу до WELCOME_MAX_WAIT_MS. Без ожидания приветствие
  * уходит без reply или раньше поста.
+ *
+ * Опрос идёт по НАШЕЙ базе, а не через Telegram getUpdates: пока у бота
+ * установлен вебхук, getUpdates отвечает 409 Conflict, и вызывать его нельзя
+ * (иначе пришлось бы снимать вебхук и ломать всё направление TG -> Discord).
  */
 async function waitForDiscussionCopy(
   env: Env,
   postMessageId: string
 ): Promise<string | null> {
-  await delay(WELCOME_DELAY_MS);
+  const attempts =
+    1 + Math.ceil((WELCOME_MAX_WAIT_MS - WELCOME_DELAY_MS) / WELCOME_POLL_MS);
 
-  let copy = await findDiscussionPostCopy(env, postMessageId);
-  const deadline = Date.now() + (WELCOME_MAX_WAIT_MS - WELCOME_DELAY_MS);
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    await delay(attempt === 1 ? WELCOME_DELAY_MS : WELCOME_POLL_MS);
 
-  while (copy === null && Date.now() < deadline) {
-    await delay(WELCOME_POLL_MS);
-    copy = await findDiscussionPostCopy(env, postMessageId);
+    const copy = await findDiscussionPostCopy(env, postMessageId);
+    console.log(
+      "[News Publish] auto-forward poll",
+      JSON.stringify({
+        attempt,
+        attempts,
+        post: postMessageId,
+        copy: copy ?? false,
+      })
+    );
+
+    if (copy) return copy;
   }
 
-  return copy;
+  return null;
 }
 
 function nowSeconds(): number {
