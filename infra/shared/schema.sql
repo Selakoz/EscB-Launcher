@@ -111,3 +111,16 @@ CREATE TABLE IF NOT EXISTS news_threads (
 CREATE INDEX IF NOT EXISTS idx_nt_thread ON news_threads(discord_thread_id);
 CREATE INDEX IF NOT EXISTS idx_nt_tg ON news_threads(telegram_post_message_id);
 CREATE INDEX IF NOT EXISTS idx_nt_ds_post ON news_threads(discord_post_message_id);
+
+-- News Sync: копия поста канала в привязанной группе обсуждения.
+-- У копии свой message_id, а reply_to_message_id относится к чату группы,
+-- поэтому приветствие и комментарии отвечают на копию, а не на пост канала.
+-- Заполняется обработчиком is_automatic_forward в /telegram/webhook.
+-- Миграция для существующей базы: infra/news-sync/migrations/003_news_auto_forwards.sql.
+CREATE TABLE IF NOT EXISTS news_auto_forwards (
+    channel_message_id    TEXT PRIMARY KEY,
+    discussion_message_id TEXT NOT NULL UNIQUE,
+    created_at            INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_naf_discussion ON news_auto_forwards(discussion_message_id);

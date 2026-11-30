@@ -121,6 +121,52 @@ def attachments_payload(message: discord.Message) -> list:
     return result
 
 
+def parse_discord_mentions(text: str, message: discord.Message) -> str:
+    """Заменяет Discord-упоминания на читаемый текст.
+
+    <@123> / <@!123> -> @display_name, <@&123> -> @role_name.
+
+    Сначала берём уже разобранные кэши самого сообщения
+    (`message.mentions` / `message.role_mentions`): они заполняются всегда,
+    даже если участника нет в кэше гильдии. Гильдия — вторая попытка,
+    `@user_<id>` / `@role_<id>` — последняя, чтобы текст не терялся.
+    """
+    if not text or "<@" not in text:
+        return text
+
+    users = {
+        str(user.id): getattr(user, "display_name", None) or user.name
+        for user in message.mentions
+    }
+    roles = {str(role.id): role.name for role in message.role_mentions}
+    guild = message.guild
+
+    def replace_user(match) -> str:
+        user_id = match.group(1)
+        if user_id in users:
+            return f"@{users[user_id]}"
+        if guild is not None:
+            member = guild.get_member(int(user_id))
+            if member is not None:
+                return f"@{getattr(member, 'display_name', None) or member.name}"
+        return f"@user_{user_id}"
+
+    def replace_role(match) -> str:
+        role_id = match.group(1)
+        if role_id in roles:
+            return f"@{roles[role_id]}"
+        if guild is not None:
+            role = guild.get_role(int(role_id))
+            if role is not None:
+                return f"@{role.name}"
+        return f"@role_{role_id}"
+
+    # Роли — первыми: `<@&id>` иначе не матчится, но так намерение очевиднее.
+    text = re.sub(r"<@&(\d+)>", replace_role, text)
+    text = re.sub(r"<@!?(\d+)>", replace_user, text)
+    return text
+
+
 def post_to_worker(path: str, payload: dict, label: str) -> None:
     """POST в воркер с логированием результата (для новых news-роутов)."""
     worker_url = worker_base_url()
@@ -150,7 +196,7 @@ def post_to_worker(path: str, payload: dict, label: str) -> None:
 
 def handle_news_post(message: discord.Message) -> None:
     """Пост в #news: воркер создаст тред, зеркало в Telegram и кнопку."""
-    text = (message.content or "").strip()
+    text = parse_discord_mentions((message.content or "").strip(), message)
     attachments = attachments_payload(message)
     if not text and not attachments:
         return
@@ -188,7 +234,7 @@ def handle_news_post(message: discord.Message) -> None:
 
 def handle_news_thread_comment(message: discord.Message) -> None:
     """Комментарий в треде новости: цитатой в Telegram-пост."""
-    text = (message.content or "").strip()
+    text = parse_discord_mentions((message.content or "").strip(), message)
     attachments = attachments_payload(message)
     if not text and not attachments:
         return
@@ -427,7 +473,7 @@ async def on_message(message: discord.Message) -> None:
     ds_id = str(message.author.id)
     ds_username = message.author.name
     ds_nick = getattr(message.author, "display_name", None) or ds_username
-    text = message.content or ""
+    text = parse_discord_mentions(message.content or "", message)
 
     # Собираем вложения
     attachments = []

@@ -590,6 +590,7 @@ Telegram @escapebook_news ► news-telegram-bot ┘        │
 | `news` | Новости: `id` (UUID), `date`, `title` (100 символов), `excerpt` (300), `body`, `image_url`, `author`, `tags` (JSON-массив), `pinned`, `source`, `discord_message_id`, `telegram_message_id`. |
 | `news_comments` | Комментарии: `id` (UUID), `news_id`, `author`, `text`, `date`, `source`, `thread_id`. |
 | `news_threads` | Обсуждение новости: `news_id`, `discord_thread_id`, `discord_post_message_id`, `telegram_post_message_id`, `title`, `created_at`. Все ID, кроме `news_id`, — `UNIQUE`. |
+| `news_auto_forwards` | Автопересылка поста канала в группу: `channel_message_id` (PK), `discussion_message_id` (`UNIQUE`), `created_at`. По ней приветствие и комментарии отвечают на копию поста в группе. |
 | `message_map_tg_to_ds` | Соответствие Telegram → Discord. Колонка `discord_thread_id` (заполняется только для комментариев новостей) нужна для вложенных ответов. |
 
 `id` новости — UUID-строка, а не число. Старый `GET /api/news` в
@@ -938,12 +939,23 @@ CREATE INDEX IF NOT EXISTS idx_nt_ds_post ON news_threads(discord_post_message_i
 ALTER TABLE message_map_tg_to_ds ADD COLUMN discord_thread_id TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_map_tg_thread ON message_map_tg_to_ds(discord_thread_id);
+
+-- Копия поста канала в привязанной группе обсуждения: у копии свой
+-- message_id, поэтому приветствие и комментарии отвечают на неё.
+CREATE TABLE IF NOT EXISTS news_auto_forwards (
+  channel_message_id TEXT PRIMARY KEY,
+  discussion_message_id TEXT NOT NULL UNIQUE,
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_naf_discussion ON news_auto_forwards(discussion_message_id);
 ```
 
 Или одной командой:
 
 ```powershell
 npx wrangler d1 execute escapebook-db --remote --file=infra/news-sync/migrations/002_news_threads.sql
+npx wrangler d1 execute escapebook-db --remote --file=infra/news-sync/migrations/003_news_auto_forwards.sql
 ```
 
 > `duplicate column name: discord_thread_id` = миграция уже применена.
@@ -1080,6 +1092,13 @@ listener-ом и внешними вызовами.
 `message_map_tg_to_ds` (TG → комментарий, с `discord_thread_id` для вложенных
 ответов).
 
+> **На что именно reply.** `reply_to_message_id` относится к чату группы, а
+> `news_threads.telegram_post_message_id` — id поста в канале. Поэтому воркер
+> сначала ищет копию поста в `news_auto_forwards` (`channel_message_id` →
+> `discussion_message_id`) и отвечает на неё. Если копию ещё не видели —
+> пробует id канала, и при отказе Telegram повторяет отправку без reply, чтобы
+> комментарий не потерялся.
+
 > Если пост не привязан к группе (или удалён), Telegram отклоняет
 > `reply_to_message_id`; воркер повторяет отправку без reply, чтобы комментарий
 > не потерялся.
@@ -1105,11 +1124,17 @@ listener-ом и внешними вызовами.
 
 > **Автопересылка поста.** В привязанной группе у копии поста свой
 > `message_id`, поэтому одного поиска по `telegram_post_message_id` мало.
-> При приходе `is_automatic_forward` воркер записывает пару
-> (копия → пост канала) в `message_map_tg_to_ds` — даже если строки в
-> `news_threads` ещё нет (автопересылка приходит раньше, чем воркер успевает
-> сохранить публикацию). Ответы ищутся и по копии, и по `forward_origin`, так
-> что работают независимо от порядка апдейтов.
+> При приходе `is_automatic_forward` воркер пишет пару
+> `channel_message_id → discussion_message_id` в `news_auto_forwards` (и дубль
+> в `message_map_tg_to_ds`). Строки в `news_threads` в этот момент может ещё не
+> быть: автопересылка приходит раньше, чем воркер сохранит публикацию — это
+> нормально, карта от этого не зависит. Ответы ищутся и по копии, и по
+> `forward_origin`, так что работают независимо от порядка апдейтов.
+>
+> Приветствие ждёт копию не «слепо»: после 2 секунд оно проверяет
+> `news_auto_forwards` каждые 500 мс (но не дольше 5 секунд суммарно). Если
+> копия так и не появилась — приветствие уходит без reply, но всё равно после
+> поста.
 
 > **Вложенные ответы** требуют колонку
 > `message_map_tg_to_ds.discord_thread_id` (см. 16.7.1). Без неё работает
@@ -1147,9 +1172,24 @@ curl.exe -X POST https://escapebook-tg-bridge.<account>.workers.dev/bridge/disco
 | `unknown_thread` | Тред создан не воркером (например, старым `news-discord-bot`) — удалите старую ветку или запустите publish повторно |
 | `thread_failed` | Бот не видит канал `#news` или не может создавать треды |
 | Комментарии в канале, а не в группе | Не задан `TG_NEWS_DISCUSSION_ID` — используется канал публикации |
-| Комментарий без reply на пост | Пост не привязан к группе обсуждения (linking в настройках канала) — сообщение всё равно доставлено |
+| Комментарий без reply на пост | Копии поста нет в `news_auto_forwards` (см. 16.7.1): канал не привязан к группе или вебхук не получал автопересылку |
 | Две ветки на одну новость | Одновременно работают `news-discord-bot` и новый путь: отключите `AUTO_CREATE_THREAD` у Node-бота |
 | Новость не появилась | Не задан `TG_NEWS_CHANNEL_ID` / `DS_NEWS_CHANNEL_ID` или `news_threads` не создана (см. 16.7.1) |
+
+#### 16.7.6. Упоминания Discord → Telegram
+
+HF-listener заменяет Discord-разметку упоминаний на читаемый текст **до**
+отправки в воркер, поэтому она работает во всех трёх направлениях: основной
+чат, пост в `#news`, комментарий в треде новости.
+
+| Discord | Telegram |
+| --- | --- |
+| `<@123456789>` и `<@!123456789>` | `@display_name` (из `message.mentions`, иначе из гильдии) |
+| `<@&123456789>` | `@role_name` (из `message.role_mentions`, иначе из гильдии) |
+| неизвестный пользователь/роль | `@user_<id>` / `@role_<id>` — текст не теряется |
+
+`@everyone` и `@here` приходят обычным текстом и не трогаются. Функция —
+`parse_discord_mentions` в `infra/discord-listener/app.py`.
 
 > **Медиа новостей.** `escapebook-news` копирует картинки в R2; новый путь
 > сохраняет `image_url` как есть (URL Discord/Telegram со временем истекает).
