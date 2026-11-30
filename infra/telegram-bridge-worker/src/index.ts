@@ -1220,36 +1220,6 @@ function newsDiscussionChatId(env: Env): string {
 }
 
 /**
- * Приветствие в треде Discord. Текст ровно тот же, что и в Telegram:
- * обсуждение одно, правила должны быть озвучены в обеих платформах.
- *
- * Listener игнорирует сообщения ботов, поэтому эха Telegram -> Discord нет.
- */
-async function sendDiscordWelcome(
-  env: Env,
-  threadId: string
-): Promise<string | null> {
-  const sentId = await sendDiscordMessageTo(env, threadId, NEWS_WELCOME_TEXT);
-
-  if (sentId) {
-    console.log(
-      "[News Publish]",
-      JSON.stringify({
-        discord_welcome_thread: threadId,
-        discord_message_id: sentId,
-      })
-    );
-  } else {
-    console.error(
-      "[News Publish] discord welcome failed for thread",
-      threadId
-    );
-  }
-
-  return sentId;
-}
-
-/**
  * Приветствие в группе обсуждения.
  *
  * В канал кнопки не добавляются: пост должен остаться обычным сообщением
@@ -1465,6 +1435,52 @@ async function sendTelegramPhoto(
 }
 
 /**
+ * Приветствие в только что созданном треде Discord — те же слова, что и в
+ * группе обсуждения Telegram (общая константа NEWS_WELCOME_TEXT), чтобы
+ * правила были видны с обеих сторон.
+ *
+ * Ошибка здесь не критична: тред уже создан, а приветствие в Telegram уходит
+ * независимо. Поэтому возвращаем null и пишем в лог, а не прерываем публикацию.
+ */
+async function sendDiscordWelcome(
+  env: Env,
+  threadId: string
+): Promise<string | null> {
+  const token = env.DS_BOT_TOKEN;
+  if (typeof token !== "string" || token.length === 0) return null;
+
+  try {
+    const response = await fetch(
+      `${DISCORD_API_BASE}/channels/${threadId}/messages`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bot ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ content: NEWS_WELCOME_TEXT }),
+      }
+    );
+
+    if (!response.ok) {
+      console.error(
+        "[News Publish] discord welcome failed:",
+        response.status,
+        await readDiscordDescription(response),
+        `(thread=${threadId})`
+      );
+      return null;
+    }
+
+    const data = (await response.json()) as { id?: string };
+    return typeof data.id === "string" ? data.id : null;
+  } catch (err) {
+    console.error("[News Publish] discord welcome error:", String(err));
+    return null;
+  }
+}
+
+/**
  * Гарантирует, что у новости есть пост в Discord, пост в Telegram и тред.
  * Для discord-источника пост в DS уже существует, для telegram — наоборот,
  * недостающая сторона создаётся зеркалом.
@@ -1558,10 +1574,15 @@ async function ensureNewsThread(
     })
   );
 
-  // Приветствие в Discord-тред — сразу после его создания и до приветствия
-  // в Telegram. Стоит после записи в news_threads, чтобы ретрай публикации
-  // (он выходит по `existing`) не задублировал сообщение.
-  await sendDiscordWelcome(env, row.discord_thread_id);
+  // Приветствие в тред Discord — до Telegram-приветствия (тред уже создан,
+  // ждать автопересылку в группу не нужно).
+  const discordWelcomeId = await sendDiscordWelcome(env, row.discord_thread_id);
+  if (!discordWelcomeId) {
+    console.error(
+      "[News Publish] discord welcome was not delivered for thread",
+      row.discord_thread_id
+    );
+  }
 
   const welcomeChatId = (env.TG_NEWS_DISCUSSION_ID ?? "").trim();
   if (welcomeChatId.length > 0) {
