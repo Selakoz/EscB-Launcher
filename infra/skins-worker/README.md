@@ -6,7 +6,8 @@ No R2, no external object storage, no credit card.
 - Public: `GET /api/skins/:nickname.png`, `GET /api/skins/:nickname.json`,
   `GET /api/skins/:nickname/info`, `GET /api/skins/:nickname/face.png`
 - Authenticated: `POST /api/skins/upload`, `DELETE /api/skins`
-- CORS: `*` for public GETs; upload/delete restricted to `https://escapebook.site`
+- CORS: `*` for public GETs; upload/delete echo the caller's origin, restricted
+  to `https://escapebook.site` and `https://www.escapebook.site`
 - Limits: PNG only, max 1 MB, 64x64 or 64x32
 
 ## One-time D1 setup
@@ -89,6 +90,22 @@ Errors are JSON: `{ "ok": false, "error": "code", "message": "..." }`.
 Status codes: `400` invalid PNG/dimensions/nickname, `401` missing/invalid
 token, `413` file over 1 MB, `503` auth unavailable (missing config or the auth
 worker is down).
+
+### CORS and preflight
+
+A multipart upload with an `Authorization` header is not a simple request, so
+the browser sends `OPTIONS /api/skins/upload` first.
+
+- `OPTIONS` always answers **204** with `Access-Control-Allow-Methods:
+  GET, POST, DELETE, OPTIONS`, `Access-Control-Allow-Headers: Authorization,
+  Content-Type, X-HWID` and `Access-Control-Max-Age: 86400`.
+- `Access-Control-Allow-Origin` echoes the request's `Origin` when it is
+  `https://escapebook.site`, `https://www.escapebook.site` (or a localhost dev
+  server). A response may hold only one value, so the worker never lists both.
+- All other responses (including errors) carry the same headers; an unknown
+  origin receives no `Access-Control-Allow-Origin` and the browser blocks it.
+- In DevTools → Network a successful browser upload shows two requests:
+  `OPTIONS` → `204`, then `POST` → `200`.
 
 ## Face previews
 

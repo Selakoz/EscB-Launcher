@@ -52,7 +52,16 @@ interface SkinInfoRow {
   updated_at: number;
 }
 
-const ALLOWED_ORIGIN = "https://escapebook.site";
+const PRIMARY_ORIGIN = "https://escapebook.site";
+// The site is reachable under both names. A response may carry only ONE
+// Access-Control-Allow-Origin value, so the worker echoes whichever of these
+// the browser sent instead of trying to list both.
+const ALLOWED_ORIGINS = new Set([
+  PRIMARY_ORIGIN,
+  "https://www.escapebook.site",
+]);
+// Local static servers used while developing the website.
+const LOCAL_ORIGIN_RE = /^http:\/\/(localhost|127\.0\.0\.1)(:\d{1,5})?$/;
 const MAX_SKIN_BYTES = 1_048_576; // 1 MiB
 // Cold starts on the auth worker plus a D1 round-trip can exceed a few seconds,
 // so allow a little slack before treating the call as a network failure.
@@ -81,14 +90,24 @@ function getDefaultSkin(): Uint8Array {
   return defaultSkinBytes;
 }
 
+function isAllowedOrigin(origin: string): boolean {
+  return ALLOWED_ORIGINS.has(origin) || LOCAL_ORIGIN_RE.test(origin);
+}
+
 function corsHeaders(origin: string | null): Headers {
   const headers = new Headers();
   headers.set("Vary", "Origin");
-  // Workers/launchers usually send no Origin header; still advertise the
-  // allowed origin so the response is cacheable and consistent.
-  if (!origin || origin === ALLOWED_ORIGIN) {
-    headers.set("Access-Control-Allow-Origin", ALLOWED_ORIGIN);
+  if (!origin) {
+    // Workers/launchers usually send no Origin header; still advertise the
+    // canonical site so the response is cacheable and consistent.
+    headers.set("Access-Control-Allow-Origin", PRIMARY_ORIGIN);
+  } else if (isAllowedOrigin(origin)) {
+    // Echo exactly one origin: browsers reject a response that lists several
+    // (or "*" together with credentials).
+    headers.set("Access-Control-Allow-Origin", origin);
+    headers.set("Access-Control-Allow-Credentials", "true");
   }
+  // A disallowed origin gets no allow-origin header: the browser blocks it.
   return headers;
 }
 
@@ -1216,11 +1235,11 @@ async function handleDelete(
   return jsonResponse({ ok: true }, 200, origin, { "Cache-Control": "no-store" });
 }
 
+// Preflight for the browser: a multipart upload with an Authorization header is
+// not a "simple" request, so the browser asks first. Always answer 204; only
+// allowed origins receive Access-Control-Allow-Origin (see corsHeaders).
 function handleOptions(request: Request): Response {
   const origin = request.headers.get("Origin");
-  if (origin && origin !== ALLOWED_ORIGIN) {
-    return errorResponse(403, "origin_not_allowed", "Origin is not allowed.", origin);
-  }
   const headers = corsHeaders(origin);
   headers.set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
   headers.set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-HWID");

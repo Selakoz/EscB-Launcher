@@ -626,6 +626,11 @@ origin'ам `Access-Control-Allow-Origin` не отправляется, поэ�
   сессию (даже если воркер недоступен).
 - `escapebook-skins` пробрасывает входящий `X-HWID` в `/auth/validate`: загрузка
   из лаунчера проверяется по устройству, веб-загрузка — только по токену.
+- CORS воркера скинов: публичные `GET` отдают `*`; загрузка/удаление
+  возвращают `Access-Control-Allow-Origin`, равный origin'у запроса, только для
+  `https://escapebook.site` и `https://www.escapebook.site` (плюс localhost для
+  разработки). `OPTIONS`-preflight всегда отвечает `204`, поэтому в DevTools
+  видно два запроса: `OPTIONS 204` и `POST 200`.
 
 ## 16. Синхронизация новостей: Discord + Telegram + сайт
 
