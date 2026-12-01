@@ -262,9 +262,21 @@ async function hashIp(ip: string | null): Promise<string | null> {
 // failing every login with "no such column".
 type SessionSchema = "v2" | "legacy";
 let cachedSessionSchema: SessionSchema | null = null;
+let cachedSessionSchemaAt = 0;
+// "legacy" is re-checked every minute so applying migration 004 switches the
+// worker over without waiting for the isolate to be recycled.
+const LEGACY_SCHEMA_RECHECK_SECONDS = 60;
 
 async function getSessionSchema(env: Env): Promise<SessionSchema> {
-  if (cachedSessionSchema !== null) return cachedSessionSchema;
+  const now = nowSeconds();
+  if (
+    cachedSessionSchema === "v2" ||
+    (cachedSessionSchema === "legacy" &&
+      now - cachedSessionSchemaAt < LEGACY_SCHEMA_RECHECK_SECONDS)
+  ) {
+    return cachedSessionSchema;
+  }
+  cachedSessionSchemaAt = now;
   try {
     await env.DB.prepare(
       "SELECT client_type, device_id, last_active_at, session_id FROM sessions LIMIT 1"
