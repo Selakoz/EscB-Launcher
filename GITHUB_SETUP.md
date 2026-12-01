@@ -493,48 +493,85 @@ Dashboard → Workers → `escapebook-auth` → Settings → Variables and Secre
 Итог: чтобы DS→TG не сломался после деплоя, `TG_CHAT_ID` живёт в
 GitHub-секрете, а не в Dashboard Variable.
 
-## 15. Безопасные сессии: HWID и одна активная сессия
+## 15. Сессии: несколько устройств и `client_type`
 
-Каждый токен сессии привязан к устройству (HWID) и действует **30 дней**.
-Успешный вход инвалидирует **все** предыдущие токены игрока (строгая политика
-«одно активное устройство»). Украденный токен без совпадающего `hwid` не работает.
+Каждый токен привязан к устройству (HWID) и живёт **30 дней с момента
+последнего запроса**. У игрока может быть до **10** независимых сессий
+(браузер, лаунчер, мобильный клиент): вход на одном клиенте **не** завершает
+остальные. Украденный токен без совпадающего `hwid` по-прежнему не работает.
 
 ### 15.1. Схема `sessions`
 
-Таблица создаётся из `infra/shared/schema.sql` (новая установка) или миграцией
-`infra/shared/migrations/003_sessions_hwid.sql` (существующая база):
+Таблица создаётся из `infra/shared/schema.sql` (новая установка). Существующая
+база требует миграции `infra/shared/migrations/004_client_sessions.sql`:
 
 ```sql
-ALTER TABLE sessions ADD COLUMN ds_id TEXT;
-ALTER TABLE sessions ADD COLUMN tg_id TEXT;
-ALTER TABLE sessions ADD COLUMN hwid TEXT;
-ALTER TABLE sessions ADD COLUMN is_valid INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE sessions ADD COLUMN client_type TEXT NOT NULL DEFAULT 'web';
+ALTER TABLE sessions ADD COLUMN device_id TEXT;
+ALTER TABLE sessions ADD COLUMN last_active_at INTEGER;
+ALTER TABLE sessions ADD COLUMN ip_hash TEXT;
+ALTER TABLE sessions ADD COLUMN session_id TEXT;
+
+UPDATE sessions SET client_type = 'web' WHERE client_type IS NULL OR client_type = '';
+UPDATE sessions SET last_active_at = COALESCE(created_at, strftime('%s','now'))
+WHERE last_active_at IS NULL;
+UPDATE sessions SET session_id = lower(hex(randomblob(8))) WHERE session_id IS NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_session_id ON sessions(session_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_active
+    ON sessions(mc_nickname, is_valid, expires_at);
 ```
 
 Применить один раз (SQLite не поддерживает `ADD COLUMN IF NOT EXISTS`):
 
 ```powershell
-npx wrangler d1 execute escapebook-db --remote --file=infra/shared/migrations/003_sessions_hwid.sql
+npx wrangler d1 execute escapebook-db --remote --file=infra/shared/migrations/004_client_sessions.sql
 ```
+
+> Рабочий воркер определяет схему при первом запросе: пока миграция не
+> применена, логин продолжает работать в старом режиме (без `client_type` и
+> списка сессий). После применения DDL новые поля включаются сами — повторный
+> деплой не нужен.
 
 Итоговая структура:
 
 | Колонка | Назначение |
 | --- | --- |
-| `token` | Первичный ключ (32 hex). |
+| `token` | Первичный ключ (32 hex). Секрет: наружу не отдаётся. |
+| `session_id` | Публичный id сессии (16 hex), его показывает `/auth/sessions/list`. |
 | `ds_id`, `tg_id` | Привязанные Discord/Telegram ID (TEXT). |
 | `mc_nickname` | Владелец сессии. |
 | `hwid` | 32-hex идентификатор устройства, создавшего токен. |
-| `created_at`, `expires_at` | Unix-время; срок жизни 30 дней. |
-| `is_valid` | `1` — активна, `0` — отозвана/заменена. |
+| `client_type` | `web` (по умолчанию), `launcher`, `mobile`. |
+| `device_id` | Fingerprint браузера / HWID лаунчера; у старых строк `NULL`. |
+| `last_active_at` | Unix-время последнего запроса с этим токеном. |
+| `ip_hash` | Усечённый SHA-256 IP клиента (с солью) для разбора инцидентов. |
+| `created_at`, `expires_at` | Unix-время; срок жизни 30 дней с последней активности. |
+| `is_valid` | `1` — активна, `0` — отозвана/вытеснена. |
 
 ### 15.2. Endpoint'ы `escapebook-auth`
 
-- `POST /auth/confirm-otp` — тело `{mc_nickname, code, hwid}` (HWID также можно
+| Метод | Путь | Назначение |
+| --- | --- | --- |
+| `POST` | `/auth/request-otp`, `/auth/request-otp-discord` | Запрос кода (Telegram/Discord). |
+| `POST` | `/auth/confirm-otp` | Подтверждение кода и создание сессии. |
+| `GET` | `/auth/validate` | Проверка токена + продление срока. |
+| `GET` | `/auth/me` | Профиль по токену. |
+| `POST` | `/auth/logout` | Завершает **только текущий** токен. |
+| `GET` | `/auth/sessions/list` | Список активных сессий игрока. |
+| `POST` | `/auth/sessions/revoke` | Завершает одну сессию по `session_id`. |
+| `POST` | `/auth/sessions/revoke-all` | Завершает **все** сессии игрока. |
+
+- `POST /auth/confirm-otp` — тело
+  `{mc_nickname, code, hwid, client_type?, device_id?}` (HWID также можно
   передать заголовком `X-HWID`). После успешного OTP воркер:
-  1. отзывает все активные сессии игрока (`is_valid = 0`);
-  2. вставляет новый токен с `hwid`, `ds_id`, `tg_id` и `expires_at = now + 30d`;
-  3. возвращает `{ok:true, session_token}`.
+  1. вставляет новый токен с `client_type` (по умолчанию `web`), `device_id`
+     (по умолчанию `hwid`), `ip_hash`, `last_active_at = now` и
+     `expires_at = now + 30d`;
+  2. **не трогает** остальные сессии игрока;
+  3. если активных сессий стало больше 10 — отзывает самые старые по
+     `last_active_at`;
+  4. возвращает `{ok:true, session_token, client_type}`.
 - `GET /auth/validate` — `Authorization: Bearer <token>` и необязательный
   `X-HWID`:
   - нет строки / `is_valid = 0` / истёк срок → `401 {valid:false,
@@ -542,16 +579,43 @@ npx wrangler d1 execute escapebook-db --remote --file=infra/shared/migrations/00
   - `X-HWID` передан и не совпадает с сохранённым → `401 {valid:false,
     error:"hwid_mismatch"}`;
   - `X-HWID` не передан (веб-загрузка скина) → достаточно валидного токена;
-  - успех → `200 {valid:true, nickname}`;
+  - успех → `200 {valid:true, nickname, client_type, device_id, expires_at}`
+    и продление `last_active_at`/`expires_at` ещё на 30 дней;
   - ошибка D1 → `503 {ok:false, error:"auth_unavailable"}`.
 - `POST /auth/logout` — `Authorization: Bearer <token>`; ставит `is_valid = 0`
-  и возвращает `{ok:true}`.
+  только этому токену и возвращает `{ok:true}`.
+- `GET /auth/sessions/list` — `Authorization: Bearer <token>`; ответ
+  `{ok:true, sessions:[{id, session_id, client_type, device_id,
+  last_active_at, ip_hash, created_at, expires_at, is_current}]}`. Сырой токен
+  не возвращается: строку идентифицирует `session_id`. Пока миграция 004 не
+  применена — `503 {ok:false, error:"sessions_unavailable"}`.
+- `POST /auth/sessions/revoke` — тело `{session_id}`; отзывает строку только
+  у текущего игрока (чужой `session_id` ничего не делает). Ответ
+  `{ok:true, revoked_count}`.
+- `POST /auth/sessions/revoke-all` — отзывает все активные сессии игрока,
+  включая текущую. Ответ `{ok:true, revoked_count}`; после вызова клиент
+  очищает localStorage и показывает экран входа.
 
-CORS воркера разрешает заголовки `Authorization` и `X-HWID`, поэтому
-`escapebook-skins` может вызывать `/auth/validate` из браузера.
+#### CORS
 
-### 15.3. Поведение лаунчера
+`Access-Control-Allow-Origin` — это **allowlist**, а не `*`: заголовок эхом
+возвращает `https://escapebook.site` или `https://www.escapebook.site`
+(плюс `http://localhost:*` и `http://127.0.0.1:*` для разработки). Прочим
+origin'ам `Access-Control-Allow-Origin` не отправляется, поэтому браузер
+блокирует ответ. Заголовки: `Authorization, Content-Type, X-HWID`; методы:
+`GET, POST, OPTIONS`; на каждый `OPTIONS` отвечает `204` с этими заголовками.
 
+### 15.3. Поведение клиентов
+
+- Сайт (`assets/js/auth.js`) отправляет `client_type: "web"` и `device_id` =
+  случайный 32-hex id из `localStorage`. Кнопка «Выйти» завершает только
+  веб-сессию; страница `profile.html` показывает блок «Активные сессии» с
+  кнопками «Завершить» и «Завершить все».
+- Лаунчер (`Services/AuthService.cs`) пока **не** передаёт `client_type`:
+  его сессия получает `web`. На разделение сессий это не влияет (вход в
+  лаунчере больше не выбивает сайт), но в списке она отображается как
+  «Браузер». Чтобы показывать «Лаунчер», в тела `/auth/confirm-otp` нужно
+  добавить `"client_type": "launcher"` и `"device_id": <HWID>`.
 - `session_token` и `hwid` дублируются в `user_settings.json` (секреты никогда
   не пишутся в лог).
 - При старте и перед каждым запуском игры лаунчер вызывает `/auth/validate`

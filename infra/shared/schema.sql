@@ -13,23 +13,40 @@ CREATE TABLE IF NOT EXISTS devices (
     PRIMARY KEY (mc_nickname, hwid),
     FOREIGN KEY (mc_nickname) REFERENCES players(mc_nickname) ON DELETE CASCADE
 );
--- Session tokens are bound to the device HWID that created them. A successful
--- login invalidates every previous token for the same player (strict
--- single-session policy). Tokens expire after 30 days (expires_at, unix seconds).
+-- Session tokens are bound to the device that created them. A player may keep
+-- several independent sessions at once (website, launcher, mobile), so signing
+-- in on one client no longer invalidates the others. `client_type` records the
+-- client that created the token, `session_id` is the public identifier exposed
+-- by /auth/sessions/list (the raw token never leaves the client). A session
+-- expires 30 days after its last request (last_active_at + TTL, unix seconds).
+-- Existing databases: infra/shared/migrations/004_client_sessions.sql.
 CREATE TABLE IF NOT EXISTS sessions (
-    token       TEXT PRIMARY KEY,
-    ds_id       TEXT,
-    tg_id       TEXT,
-    mc_nickname TEXT NOT NULL,
-    hwid        TEXT,
-    created_at  INTEGER NOT NULL DEFAULT (strftime('%s','now')),
-    expires_at  INTEGER NOT NULL,
-    is_valid    INTEGER NOT NULL DEFAULT 1,
+    token          TEXT PRIMARY KEY,
+    -- Public id (16 hex). UNIQUE, but nullable for rows created before 004.
+    session_id     TEXT UNIQUE,
+    ds_id          TEXT,
+    tg_id          TEXT,
+    mc_nickname    TEXT NOT NULL,
+    hwid           TEXT,
+    -- 'web' | 'launcher' | 'mobile'
+    client_type    TEXT NOT NULL DEFAULT 'web',
+    -- Browser fingerprint / launcher HWID (NULL for pre-004 sessions).
+    device_id      TEXT,
+    -- Unix seconds of the last request made with this token.
+    last_active_at INTEGER,
+    -- Truncated SHA-256 of the client IP: useful for abuse investigation, not
+    -- personal data.
+    ip_hash        TEXT,
+    created_at     INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+    expires_at     INTEGER NOT NULL,
+    is_valid       INTEGER NOT NULL DEFAULT 1,
     FOREIGN KEY (mc_nickname) REFERENCES players(mc_nickname) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_nickname ON sessions(mc_nickname);
 CREATE INDEX IF NOT EXISTS idx_sessions_ds_id ON sessions(ds_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_tg_id ON sessions(tg_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_active
+    ON sessions(mc_nickname, is_valid, expires_at);
 
 CREATE TABLE IF NOT EXISTS otp_codes (
     mc_nickname TEXT PRIMARY KEY,
