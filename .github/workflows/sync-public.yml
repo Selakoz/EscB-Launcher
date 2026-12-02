@@ -1,0 +1,50 @@
+name: Sync public config and banner
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "config.json"
+      - "assets/banner.png"
+      - "Assets/banner.png"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout private repo
+        uses: actions/checkout@v4
+
+      - name: Checkout public repo
+        uses: actions/checkout@v4
+        with:
+          repository: Selakoz/EscB-Launcher
+          token: ${{ secrets.PUBLIC_REPO_TOKEN }}
+          path: public
+
+      # Public repo expects assets/banner.png; the private repo tracks the
+      # banner as Assets/banner.png. Both cases are supported so the job works
+      # on case-sensitive Linux runners.
+      - name: Copy config and banner
+        run: |
+          mkdir -p public/assets
+          cp config.json public/config.json
+          if [ -f assets/banner.png ]; then
+            cp assets/banner.png public/assets/banner.png
+          else
+            cp Assets/banner.png public/assets/banner.png
+          fi
+
+      - name: Commit and push
+        working-directory: public
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add config.json assets/banner.png
+          git commit -m "Sync config/banner from private repo" || echo "No changes"
+          git push origin HEAD:main

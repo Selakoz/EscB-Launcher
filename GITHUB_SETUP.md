@@ -1431,3 +1431,51 @@ hf upload <user>/escapebook-discord-listener infra/discord-listener . --repo-typ
 - **Проверка**: 
   1. Открой `https://escapebook-hf-keepalive.fireman777sasha.workers.dev/ping` → ожидаемый ответ: `{"ok": true, "status": 200, ...}`.
   2. Cloudflare Dashboard → Workers → `escapebook-hf-keepalive` → Logs → Real-time logs → должно появляться `[Keepalive] ... ok=true` каждые 5 минут.
+
+## 18. Синхронизация config.json и баннера в публичный репозиторий
+
+Приватный репозиторий `Selakoz/EscB-Launcher_private` — источник истины, а
+публичный `Selakoz/EscB-Launcher` содержит только релизы и файлы, которые нужны
+игрокам: `config.json` и `assets/banner.png` (лаунчер читает их по Raw-ссылкам).
+
+Workflow `.github/workflows/sync-public.yml` запускается при пуше в `main`,
+если изменился `config.json` или баннер, и копирует **только** эти два файла в
+публичный репозиторий:
+
+| Приватный репозиторий | Публичный репозиторий |
+| --- | --- |
+| `config.json` | `config.json` |
+| `Assets/banner.png` (в git путь с заглавной `A`) | `assets/banner.png` |
+
+Исходники, инфраструктура, другие workflow и прочие файлы не синхронизируются.
+Существующие deploy-workflow не затрагиваются.
+
+### 18.1. Секрет `PUBLIC_REPO_TOKEN`
+
+Workflow нужен доступ на запись в публичный репозиторий. Создайте
+**Personal Access Token** с правом записи в `Selakoz/EscB-Launcher`:
+
+- классический PAT — scope **`repo`**;
+- либо fine-grained PAT — доступ только к репозиторию `Selakoz/EscB-Launcher`
+  с разрешением **Contents: Read and write**.
+
+Затем добавьте его в **приватный** репозиторий:
+Settings → Secrets and variables → Actions → **New repository secret**:
+
+| Имя | Значение |
+| --- | --- |
+| `PUBLIC_REPO_TOKEN` | PAT с доступом на запись к `Selakoz/EscB-Launcher` |
+
+Без этого секрета шаг `Checkout public repo` завершится ошибкой.
+
+### 18.2. Запуск и проверка
+
+1. Внесите изменение в `config.json` или `Assets/banner.png` и запушьте в `main`.
+2. Actions → **Sync public config and banner** → убедитесь, что job `sync`
+   завершился успешно.
+3. В публичном репозитории появится коммит
+   `Sync config/banner from private repo` с обновлёнными `config.json` и
+   `assets/banner.png`.
+4. Если файлы не изменились, workflow пишет `No changes` и ничего не коммитит.
+
+Для ручного запуска используйте **Run workflow** у этого workflow.
