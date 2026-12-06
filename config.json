@@ -1,0 +1,92 @@
+{
+  "jvm_preset_version": 1,
+  "default_jvm_args": "-XX:+UnlockExperimentalVMOptions -XX:+UseG1GC -XX:G1NewSizePercent=20 -XX:G1ReservePercent=20 -XX:MaxGCPauseMillis=50 -XX:G1HeapRegionSize=16M -Dlog4j2.formatMsgNoLookups=true",
+  "discord_webhook_url": "",
+  "banner_url": "https://raw.githubusercontent.com/Selakoz/EscB-Launcher/main/assets/banner.png",
+  "banner_hash": "32be609e11af853c0b3d5bb7c60a1f97ad601f4dadefb1db4492b4afc9fa43a2",
+  "website_url": "https://escapebook.site/",
+  "builds": [
+    {
+      "id": "season-test",
+      "name": "Тестовая сборка (NeoForge 1.21.1)",
+      "version_profile": "neoforge-21.1.256",
+      "mc_version": "1.21.1",
+      "version": "0.0.1",
+      "client_zip_url": "https://github.com/Selakoz/EscB-Launcher/releases/download/v0.0.4/season-test.zip"
+    },
+    {
+      "id": "test",
+      "name": "Тестовая сборка",
+      "version_profile": "neoforge-21.1.256",
+      "mc_version": "1.21.1",
+      "version": "0.0.1",
+      "client_zip_url": "https://github.com/Selakoz/EscB-Launcher/releases/download/v0.0.4/season-test.zip"
+    },
+    {
+      "id": "season2",
+      "name": "Сезон 2 — Актуальный",
+      "version_profile": "neoforge-21.1.256",
+      "mc_version": "1.21.1",
+      "version": "1.0.0",
+      "client_zip_url": "https://github.com/Selakoz/EscB-Launcher/releases/download/v0.0.4/season-test.zip"
+    },
+    {
+      "id": "season1",
+      "name": "Сезон 1 — Архив",
+      "version_profile": "neoforge-21.1.256",
+      "mc_version": "1.20.1",
+      "version": "1.0.0",
+      "client_zip_url": "https://github.com/Selakoz/EscB-Launcher/releases/download/v0.0.4/season-test.zip"
+    }
+  ],
+  "secret_builds": [
+    {
+      "code": "SECRET2024",
+      "build": {
+        "id": "secret_season",
+        "name": "Секретный сезон",
+        "version_profile": "neoforge-21.1.256",
+        "mc_version": "1.21.1",
+        "version": "1.0.0",
+        "client_zip_url": "https://github.com/Selakoz/EscB-Launcher/releases/download/v0.0.4/season-test.zip"
+      }
+    }
+  ],
+  "optional_mods": [
+    {
+      "name": "Шейдеры (Iris + Sodium)",
+      "description": "Улучшают графику и повышают FPS. Требуют установленных банок в папке mods инстанса.",
+      "file_prefixes": ["iris-", "oculus-", "sodium-"],
+      "enabled_by_default": true
+    },
+    {
+      "name": "Voxy + аддоны",
+      "description": "Пакет оптимизации и визуальных улучшений на основе Voxy.",
+      "file_prefixes": ["voxy-", "voxyaddons-"],
+      "enabled_by_default": true
+    },
+    {
+      "name": "Дополнительные визуальные аддоны",
+      "description": "Дополнительная графика и эффекты, могут снижать FPS на слабых ПК.",
+      "file_prefixes": ["extra-visual-"],
+      "enabled_by_default": false
+    },
+    {
+      "name": "Миникарта",
+      "description": "Выберите одну миникарту (Xaero's или JourneyMap).",
+      "type": "radio",
+      "options": [
+        {
+          "name": "Xaero's Minimap",
+          "file_prefixes": ["xaeros-"],
+          "enabled_by_default": true
+        },
+        {
+          "name": "JourneyMap",
+          "file_prefixes": ["journeymap-"],
+          "enabled_by_default": false
+        }
+      ]
+    }
+  ]
+}
