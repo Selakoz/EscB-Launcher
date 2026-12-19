@@ -3,7 +3,7 @@
   "default_jvm_args": "-XX:+UnlockExperimentalVMOptions -XX:+UseG1GC -XX:G1NewSizePercent=20 -XX:G1ReservePercent=20 -XX:MaxGCPauseMillis=50 -XX:G1HeapRegionSize=16M -Dlog4j2.formatMsgNoLookups=true",
   "discord_webhook_url": "",
   "banner_url": "https://raw.githubusercontent.com/Selakoz/EscB-Launcher/main/assets/banner.png",
-  "banner_hash": "32be609e11af853c0b3d5bb7c60a1f97ad601f4dadefb1db4492b4afc9fa43a2",
+  "banner_hash": "449a0bb07030bcff0a6f28d0418a3a9b7526c13220f613945ceeaecdae699a4f",
   "website_url": "https://escapebook.site/",
   "builds": [
     {
@@ -11,32 +11,32 @@
       "name": "Тестовая сборка (NeoForge 1.21.1)",
       "version_profile": "neoforge-21.1.256",
       "mc_version": "1.21.1",
-      "version": "0.0.1",
-      "client_zip_url": "https://github.com/Selakoz/EscB-Launcher/releases/download/v0.0.4/season-test.zip"
+      "version": "v0.0.1",
+      "client_zip_url": "https://github.com/Selakoz/EscB-Launcher/releases/latest/download/season-test.zip"
     },
     {
       "id": "test",
       "name": "Тестовая сборка",
       "version_profile": "neoforge-21.1.256",
       "mc_version": "1.21.1",
-      "version": "0.0.1",
-      "client_zip_url": "https://github.com/Selakoz/EscB-Launcher/releases/download/v0.0.4/season-test.zip"
+      "version": "v0.0.1",
+      "client_zip_url": "https://github.com/Selakoz/EscB-Launcher/releases/latest/download/season-test.zip"
     },
     {
       "id": "season2",
       "name": "Сезон 2 — Актуальный",
       "version_profile": "neoforge-21.1.256",
       "mc_version": "1.21.1",
-      "version": "1.0.0",
-      "client_zip_url": "https://github.com/Selakoz/EscB-Launcher/releases/download/v0.0.4/season-test.zip"
+      "version": "v1.0.0",
+      "client_zip_url": "https://github.com/Selakoz/EscB-Launcher/releases/latest/download/season-test.zip"
     },
     {
       "id": "season1",
       "name": "Сезон 1 — Архив",
       "version_profile": "neoforge-21.1.256",
       "mc_version": "1.20.1",
-      "version": "1.0.0",
-      "client_zip_url": "https://github.com/Selakoz/EscB-Launcher/releases/download/v0.0.4/season-test.zip"
+      "version": "v1.0.0",
+      "client_zip_url": "https://github.com/Selakoz/EscB-Launcher/releases/latest/download/season-test.zip"
     }
   ],
   "secret_builds": [
@@ -47,17 +47,30 @@
         "name": "Секретный сезон",
         "version_profile": "neoforge-21.1.256",
         "mc_version": "1.21.1",
-        "version": "1.0.0",
-        "client_zip_url": "https://github.com/Selakoz/EscB-Launcher/releases/download/v0.0.4/season-test.zip"
+        "version": "v1.0.0",
+        "client_zip_url": "https://github.com/Selakoz/EscB-Launcher/releases/latest/download/season-test.zip"
       }
     }
   ],
   "optional_mods": [
     {
-      "name": "Шейдеры (Iris + Sodium)",
-      "description": "Улучшают графику и повышают FPS. Требуют установленных банок в папке mods инстанса.",
-      "file_prefixes": ["iris-", "oculus-", "sodium-"],
+      "name": "Шейдеры (Iris)",
+      "description": "Шейдеры и улучшенная графика. Для Iris нужны установленные банки Iris или Oculus; Sodium остаётся включённым отдельно.",
+      "file_prefixes": ["iris-", "oculus-"],
       "enabled_by_default": true
+    },
+    {
+      "name": "Entity Model Features (EMF)",
+      "description": "Поддержка дополнительных моделей сущностей. Замените префикс __REPLACE_WITH_EMF_PREFIX__ на точный префикс файла EMF перед публикацией.",
+      "file_prefixes": ["__REPLACE_WITH_EMF_PREFIX__"],
+      "enabled_by_default": false
+    },
+    {
+      "name": "Аддоны EMF",
+      "description": "Дополнительные модели для EMF. Сначала включите EMF. Замените префикс __REPLACE_WITH_EMF_ADDON_PREFIX__ на точный префикс файла аддона перед публикацией.",
+      "file_prefixes": ["__REPLACE_WITH_EMF_ADDON_PREFIX__"],
+      "enabled_by_default": false,
+      "depends_on": "Entity Model Features (EMF)"
     },
     {
       "name": "Voxy + аддоны",
