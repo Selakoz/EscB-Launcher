@@ -7,36 +7,12 @@
   "website_url": "https://escapebook.site/",
   "builds": [
     {
-      "id": "season-test",
-      "name": "Тестовая сборка (NeoForge 1.21.1)",
-      "version_profile": "neoforge-21.1.256",
-      "mc_version": "1.21.1",
-      "version": "v0.0.1",
-      "client_zip_url": "https://github.com/Selakoz/EscB-Launcher/releases/latest/download/season-test.zip"
-    },
-    {
-      "id": "test",
-      "name": "Тестовая сборка",
-      "version_profile": "neoforge-21.1.256",
-      "mc_version": "1.21.1",
-      "version": "v0.0.1",
-      "client_zip_url": "https://github.com/Selakoz/EscB-Launcher/releases/latest/download/season-test.zip"
-    },
-    {
-      "id": "season2",
-      "name": "Сезон 2 — Актуальный",
-      "version_profile": "neoforge-21.1.256",
+      "id": "chapter7",
+      "name": "7 Глава",
+      "version_profile": "neoforge-21.1.268",
       "mc_version": "1.21.1",
       "version": "v1.0.0",
-      "client_zip_url": "https://github.com/Selakoz/EscB-Launcher/releases/latest/download/season-test.zip"
-    },
-    {
-      "id": "season1",
-      "name": "Сезон 1 — Архив",
-      "version_profile": "neoforge-21.1.256",
-      "mc_version": "1.20.1",
-      "version": "v1.0.0",
-      "client_zip_url": "https://github.com/Selakoz/EscB-Launcher/releases/latest/download/season-test.zip"
+      "client_zip_url": "https://github.com/Selakoz/EscB-Launcher/releases/latest/download/EscB_7.zip"
     }
   ],
   "secret_builds": [
@@ -48,7 +24,7 @@
         "version_profile": "neoforge-21.1.256",
         "mc_version": "1.21.1",
         "version": "v1.0.0",
-        "client_zip_url": "https://github.com/Selakoz/EscB-Launcher/releases/latest/download/season-test.zip"
+        "client_zip_url": "https://github.com/Selakoz/EscB-Launcher/releases/latest/download/EscB_7.zip"
       }
     }
   ],
